@@ -12,6 +12,8 @@ import {
 } from "../../src/utils/SAXSScaling";
 import { SAXSPlot } from "./components/SAXSPlot";
 import { calculateDebyeReference } from "../../src/utils/DebyeReference";
+import { MultipoleGPU } from "./webgpu/MultipoleGPU";
+import { ExcludedVolumeGPU } from "./webgpu/ExcludedVolumeGPU";
 
 function App() {
     const [saxsProfile, setSaxsProfile] = useState<SAXSProfile | null>(null);
@@ -25,6 +27,10 @@ function App() {
     const [saxsAtomTypeJSON, setSaxsAtomTypeJSON] = useState("");
     const [residueAtomTypeJSON, setResidueAtomTypeJSON] = useState("");
     const [gpu, setGpu] = useState<DebyeGPU | null>(null);
+    const [multipoleGpu, setMultipoleGpu] =
+        useState<MultipoleGPU | null>(null);
+    const [excludedVolumeGpu, setExcludedVolumeGpu] =
+        useState<ExcludedVolumeGPU | null>(null);
     const [fitResult, setFitResult] = useState<SAXSFitResult | null>(null);
     const [isPreparing, setIsPreparing] = useState(false);
     const [isPrepared, setIsPrepared] = useState(false);
@@ -79,6 +85,15 @@ function App() {
                 const gpuBackend = new DebyeGPU();
                 await gpuBackend.initialise();
                 setGpu(gpuBackend);
+                const multipoleBackend = new MultipoleGPU();
+                await multipoleBackend.initialise();
+
+                setMultipoleGpu(multipoleBackend);
+
+                const excludedVolumeBackend = new ExcludedVolumeGPU();
+                await excludedVolumeBackend.initialise();
+
+                setExcludedVolumeGpu(excludedVolumeBackend);
             } catch (error) {
                 console.error("Failed to initialise SAXS calculator:", error);
             }
@@ -162,46 +177,50 @@ function App() {
     // Returns true if preparation succeeds.
     // ---------------------------------------------------------
 
-    async function prepareBuffers(): Promise<boolean> {
-        if (
-            !module ||
-            !gpu ||
-            !structureText ||
-            !structureFilename ||
-            !elementJSON ||
-            !saxsAtomTypeJSON ||
-            !residueAtomTypeJSON
-        ) {
-            console.error("Cannot prepare: required data is missing.");
-            return false;
-        }
 
-        if (isPreparing) {
-            return false;
-        }
+async function prepareBuffers(): Promise<boolean> {
+    if (
+        !module ||
+        !gpu ||
+        !structureText ||
+        !structureFilename ||
+        !elementJSON ||
+        !saxsAtomTypeJSON ||
+        !residueAtomTypeJSON ||
+        !multipoleGpu ||
+        !excludedVolumeGpu 
+    ) {
+        console.error("Cannot prepare: required data is missing.");
+        return false;
+    }
 
-        if (isPrepared) {
-            return true;
-        }
+    if (isPreparing) {
+        return false;
+    }
 
-        const activeQValues = getActiveQValues();
+    if (isPrepared) {
+        return true;
+    }
 
-        if (activeQValues.length === 0) {
-            console.error("No q-values available for calculation.");
-            return false;
-        }
+    const activeQValues = getActiveQValues();
 
-        setIsPreparing(true);
+    if (activeQValues.length === 0) {
+        console.error("No q-values available for calculation.");
+        return false;
+    }
 
-        const qValues = new module.FloatVector();
-        try {
-            console.log("===== PREPARING SAXS GPU BUFFERS =====");
+    setIsPreparing(true);
+
+    const qValues = new module.FloatVector();
+
+    try {
+        console.log("===== PREPARING SAXS GPU BUFFERS =====");
 
         for (const q of activeQValues) {
             qValues.push_back(q);
         }
 
-            console.log("Preparing amplitudes for", qValues.size(), "q values");
+        console.log("Preparing amplitudes for", qValues.size(), "q values");
 
         module.prepare_debye_gpu(
             elementJSON,
@@ -213,55 +232,193 @@ function App() {
             debugMode
         );
 
-            const posVec = module.get_positions();
-            const amplitudeVec = module.get_amplitudes();
+        // -------------------------------------------------
+        // Get direct views of the WASM position/amplitude data
+        // -------------------------------------------------
 
-            try {
-                const positions = new Float32Array(posVec.size());
+        const positions =
+            module.get_positions_view() as Float32Array;
 
-                for (let i = 0; i < posVec.size(); i++) {
-                    positions[i] = posVec.get(i);
-                }
+        const amplitudes =
+            module.get_amplitudes_view() as Float32Array;
 
-                const amplitudes = new Float32Array(amplitudeVec.size());
+        const expectedAmplitudeCount =
+            activeQValues.length * (positions.length / 3);
 
-                for (let i = 0; i < amplitudeVec.size(); i++) {
-                    amplitudes[i] = amplitudeVec.get(i);
-                }
-
-                const expectedAmplitudeCount =
-                    activeQValues.length * (positions.length / 3);
-
-                if (amplitudes.length !== expectedAmplitudeCount) {
-                    throw new Error(
-                        `Amplitude buffer has wrong size. Expected ` +
-                        `${expectedAmplitudeCount}, got ${amplitudes.length}.`
-                    );
-                }
-
-                gpu.uploadBuffers(positions, amplitudes);
-
-                setAtomCount(positions.length / 3);
-                setIsPrepared(true);
-
-                console.log("===== GPU BUFFERS READY =====");
-                console.log("Atoms:", positions.length / 3);
-                console.log("q values:", activeQValues.length);
-                console.log("Amplitudes:", amplitudes.length);
-
-                return true;
-            } finally {
-                posVec.delete();
-                amplitudeVec.delete();
-            }
-        } catch (error) {
-            console.error("Failed to prepare GPU buffers:", error);
-            return false;
-        } finally {
-            qValues.delete();
-            setIsPreparing(false);
+        if (amplitudes.length !== expectedAmplitudeCount) {
+            throw new Error(
+                `Amplitude buffer has wrong size. Expected ` +
+                `${expectedAmplitudeCount}, got ${amplitudes.length}.`
+            );
         }
+
+        gpu.uploadBuffers(positions, amplitudes);
+
+        // -------------------------------------------------
+        // GPU ATOMIC MULTIPOLES
+        // -------------------------------------------------
+
+        console.log("===== CALCULATING GPU MULTIPOLES =====");
+
+        const L = module.get_multipole_L();
+
+        const multipolePositions =
+            module.get_multipole_gpu_positions_view() as Float32Array;
+
+        const multipoleHarmonics =
+            module.get_multipole_gpu_harmonics_view() as Float32Array;
+
+        console.log("[MultipoleGPU] L:", L);
+        console.log("[MultipoleGPU] Atoms:", positions.length / 3);
+        console.log("[MultipoleGPU] q points:", activeQValues.length);
+        console.log(
+            "[MultipoleGPU] Position values:",
+            multipolePositions.length
+        );
+        console.log(
+            "[MultipoleGPU] Harmonic values:",
+            multipoleHarmonics.length
+        );
+
+        const coefficients =
+            await multipoleGpu.calculateCoefficients(
+                new Float32Array(activeQValues),
+                multipolePositions,
+                multipoleHarmonics,
+                amplitudes,
+                L
+            );
+
+        console.log(
+            "[MultipoleGPU] Calculated coefficients:",
+            coefficients.length
+        );
+
+        // -------------------------------------------------
+        // Transfer GPU coefficients into WASM
+        // (This still uses FloatVector for now.)
+        // -------------------------------------------------
+
+        const multipoleCoefficientsVec =
+            new module.FloatVector();
+
+        try {
+            for (let i = 0; i < coefficients.length; i++) {
+                multipoleCoefficientsVec.push_back(coefficients[i]);
+            }
+
+            module.set_multipole_gpu_coefficients(
+                multipoleCoefficientsVec,
+                activeQValues.length,
+                L
+            );
+
+        } finally {
+            multipoleCoefficientsVec.delete();
+        }
+
+        console.log(
+            "[MultipoleGPU] Coefficients transferred to WASM."
+        );
+        // -------------------------------------------------
+        // GPU EXCLUDED-VOLUME MULTIPOLES
+        // -------------------------------------------------
+
+        console.log("===== CALCULATING GPU EXCLUDED-VOLUME MULTIPOLES =====");
+
+        const excludedRadialDistances =
+            module.get_excluded_volume_gpu_radial_distances_view() as Float32Array;
+
+        const excludedVolumes =
+            module.get_excluded_volume_gpu_volumes_view() as Float32Array;
+
+        const excludedVolumeCoefficients =
+            module.get_excluded_volume_gpu_volume_coefficients_view() as Float32Array;
+
+        const excludedAtomIndices =
+            module.get_excluded_volume_gpu_atom_indices_view() as Uint32Array;
+
+        // The harmonics are shared with the atomic multipole calculation.
+        const originalAtomCount = multipolePositions.length / 3;
+
+        console.log("[ExcludedVolumeGPU] L:", L);
+        console.log("[ExcludedVolumeGPU] Atoms:", excludedRadialDistances.length);
+        console.log("[ExcludedVolumeGPU] q points:", activeQValues.length);
+        console.log("[ExcludedVolumeGPU] Radial distances:", excludedRadialDistances.length);
+        console.log("[ExcludedVolumeGPU] Volumes:", excludedVolumes.length);
+        console.log("[ExcludedVolumeGPU] Volume coefficients:", excludedVolumeCoefficients.length);
+        console.log("[ExcludedVolumeGPU] Shared harmonic values:", multipoleHarmonics.length);
+        console.log("[ExcludedVolumeGPU] Atom-index values:", excludedAtomIndices.length);
+        console.log("[ExcludedVolumeGPU] Original atom count:", originalAtomCount);
+        if (excludedAtomIndices.length !== excludedRadialDistances.length) {
+            throw new Error(
+                "Excluded-volume atom-index count does not match radial-distance count."
+            );
+        }
+
+        if (originalAtomCount !== positions.length / 3) {
+            throw new Error(
+                "Atomic position and multipole position counts do not match."
+            );
+        }
+        const excludedCoefficients =
+        await excludedVolumeGpu.calculateCoefficients(
+            new Float32Array(activeQValues),
+            excludedRadialDistances,
+            excludedVolumes,
+            excludedVolumeCoefficients,
+            multipoleHarmonics,
+            excludedAtomIndices,
+            originalAtomCount,
+            L
+        );
+
+        console.log(
+            "[ExcludedVolumeGPU] Calculated positive-m coefficients:",
+            excludedCoefficients.length
+        );
+
+        // Transfer the positive-m triangular coefficients to WASM.
+        const excludedCoefficientsVec =
+            new module.FloatVector();
+
+        try {
+            for (let i = 0; i < excludedCoefficients.length; i++) {
+                excludedCoefficientsVec.push_back(excludedCoefficients[i]);
+            }
+
+            module.set_excluded_volume_gpu_coefficients(
+                excludedCoefficientsVec,
+                activeQValues.length,
+                L
+            );
+
+        } finally {
+            excludedCoefficientsVec.delete();
+        }
+
+        console.log(
+            "[ExcludedVolumeGPU] Coefficients transferred to WASM."
+        );
+        setAtomCount(positions.length / 3);
+        setIsPrepared(true);
+
+        console.log("===== GPU BUFFERS READY =====");
+        console.log("Atoms:", positions.length / 3);
+        console.log("q values:", activeQValues.length);
+        console.log("Amplitudes:", amplitudes.length);
+
+        return true;
+
+    } catch (error) {
+        console.error("Failed to prepare GPU buffers:", error);
+        return false;
+
+    } finally {
+        qValues.delete();
+        setIsPreparing(false);
     }
+}
 
     // ---------------------------------------------------------
     // MULTIPOLE L VALIDATION
@@ -374,7 +531,10 @@ async function calculateSAXSCurve() {
         console.error("No SAXS profile loaded.");
         return;
     }
-
+    if (!multipoleGpu) {
+        console.error("Multipole GPU is not ready.");
+        return;
+    }
     const activeQValues = getActiveQValues();
 
     if (activeQValues.length === 0) {
@@ -450,10 +610,10 @@ async function calculateSAXSCurve() {
         // 2. WASM MULTIPOLE INTENSITIES
         // -------------------------------------------------
 
+        module.prepare_hydration_combined_multipole_terms(SOLVENT_DENSITY);
+
         const atomicVector =
             module.get_multipole_intensities(MULTIPOLE_L);
-
-        module.prepare_hydration_combined_multipole_terms(SOLVENT_DENSITY);
 
         const combinedZeroVector =
             module.get_combined_multipole_intensities(0.0);
@@ -1024,7 +1184,7 @@ async function calculateSAXSCurve() {
             )}
             
 
-            {gpu && structureText &&
+            {gpu && multipoleGpu && excludedVolumeGpu && structureText &&
                 (!includeExperimentalData || saxsProfile) && (
                         <button
                     onClick={async () => {

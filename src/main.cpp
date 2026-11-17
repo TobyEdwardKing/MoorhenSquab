@@ -1,6 +1,6 @@
 
 #include <emscripten/bind.h>
-
+#include <emscripten/emscripten.h>
 #include "atomExtractor.hpp"
 #include "formFactor.hpp"
 #include "ApplicationState.hpp"
@@ -16,12 +16,14 @@
 #include "hydrationShell.hpp"
 #include <chrono>
 #include <iomanip>
+#include <cstdint>
 
 ApplicationState app;
 DebyeCalculator calculator;
 ProteinAtomTypeTable proteinAtomTypes;
 ScatteringModel scatteringModel;
 ExcludedVolumeModel excludedVolumeModel;
+ExcludedVolumeGPUInputs excludedVolumeGpuInputs;
 HydrationShell hydrationShell;
 std::vector<HydrationPoint> hydrationPoints;
 struct HydrationCombinedTerms
@@ -376,22 +378,58 @@ void prepare_debye_gpu(
     /*
      * Atomic multipole calculation.
      */
-     const auto atomicMultipolesStart = Clock::now();
-    scatteringModel.compute_multipoles(
+    const auto atomicMultipolesStart = Clock::now();
+
+    // Prepare coordinates and spherical harmonics for the GPU.
+    scatteringModel.prepare_multipole_gpu_inputs(
         app.atoms,
-        table,
-        qGrid,
         MULTIPOLE_L
     );
-    reportStage("Atomic multipoles", atomicMultipolesStart);
-    const auto excludedVolumeStart = Clock::now();
-    excludedVolumeModel.compute_coefficients(
-        app.atoms,
-        table,
-        qGrid,
-        MULTIPOLE_L
+
+    // Retain the CPU calculation in debug mode as a reference.
+    // The GPU result will replace these coefficients afterwards.
+    if (debug)
+    {
+        scatteringModel.compute_multipoles(
+            app.atoms,
+            table,
+            qGrid,
+            MULTIPOLE_L
+        );
+    }
+
+    // Prepare excluded-volume inputs for the GPU.
+    const auto excludedVolumePreparationStart = Clock::now();
+
+    excludedVolumeGpuInputs =
+        excludedVolumeModel.prepare_gpu_inputs(
+            app.atoms,
+            table,
+            MULTIPOLE_L
+        );
+
+    reportStage(
+        "Excluded-volume GPU input preparation",
+        excludedVolumePreparationStart
     );
-    reportStage("Excluded-volume multipoles", excludedVolumeStart);
+
+    // Retain the CPU calculation only as a debug reference.
+    if (debug)
+    {
+        const auto excludedVolumeCpuStart = Clock::now();
+
+        excludedVolumeModel.compute_coefficients(
+            app.atoms,
+            table,
+            qGrid,
+            MULTIPOLE_L
+        );
+
+        reportStage(
+            "Excluded-volume CPU reference",
+            excludedVolumeCpuStart
+        );
+    }
     std::cout
         << "Atomic multipoles calculated:\n"
         << "  Atoms: " << app.atoms.size() << "\n"
@@ -401,42 +439,42 @@ void prepare_debye_gpu(
         << (MULTIPOLE_L + 1) * (MULTIPOLE_L + 1)
         << "\n";
 
-    /*
-     * Validate excluded-volume multipoles.
-     */
-    const int EXCLUDED_VOLUME_L = MULTIPOLE_L;
+    // /*
+    //  * Validate excluded-volume multipoles.
+    //  */
+    // const int EXCLUDED_VOLUME_L = MULTIPOLE_L;
 
-    const auto& excludedVolumeCoefficients =
-        excludedVolumeModel.coefficients();
+    // const auto& excludedVolumeCoefficients =
+    //     excludedVolumeModel.coefficients();
 
-    if (excludedVolumeCoefficients.size() != qGrid.size()) {
-        throw std::runtime_error(
-            "Excluded-volume q-grid size does not match requested q-grid"
-        );
-    }
+    // if (excludedVolumeCoefficients.size() != qGrid.size()) {
+    //     throw std::runtime_error(
+    //         "Excluded-volume q-grid size does not match requested q-grid"
+    //     );
+    // }
 
-    const std::size_t expectedCoefficientCount =
-        (MULTIPOLE_L + 1) * (MULTIPOLE_L + 1);
+    // const std::size_t expectedCoefficientCount =
+    //     (MULTIPOLE_L + 1) * (MULTIPOLE_L + 1);
 
-    for (std::size_t i = 0; i < excludedVolumeCoefficients.size(); ++i) {
-        if (excludedVolumeCoefficients[i].size() != expectedCoefficientCount) {
-            throw std::runtime_error(
-                "Incorrect excluded-volume coefficient count at q index " +
-                std::to_string(i)
-            );
-        }
-    }
+    // for (std::size_t i = 0; i < excludedVolumeCoefficients.size(); ++i) {
+    //     if (excludedVolumeCoefficients[i].size() != expectedCoefficientCount) {
+    //         throw std::runtime_error(
+    //             "Incorrect excluded-volume coefficient count at q index " +
+    //             std::to_string(i)
+    //         );
+    //     }
+    // }
 
-    std::cout
-        << "Excluded-volume multipoles calculated:\n"
-        << "  Atoms: " << app.atoms.size() << "\n"
-        << "  q points requested: " << qGrid.size() << "\n"
-        << "  q rows stored: "
-        << excludedVolumeCoefficients.size() << "\n"
-        << "  L: " << EXCLUDED_VOLUME_L << "\n"
-        << "  coefficients per q: "
-        << (EXCLUDED_VOLUME_L + 1) * (EXCLUDED_VOLUME_L + 1)
-        << "\n";
+    // std::cout
+    //     << "Excluded-volume multipoles calculated:\n"
+    //     << "  Atoms: " << app.atoms.size() << "\n"
+    //     << "  q points requested: " << qGrid.size() << "\n"
+    //     << "  q rows stored: "
+    //     << excludedVolumeCoefficients.size() << "\n"
+    //     << "  L: " << EXCLUDED_VOLUME_L << "\n"
+    //     << "  coefficients per q: "
+    //     << (EXCLUDED_VOLUME_L + 1) * (EXCLUDED_VOLUME_L + 1)
+    //     << "\n";
 
     /*
      * q=0 excluded-volume normalisation diagnostic.
@@ -451,7 +489,7 @@ void prepare_debye_gpu(
             app.atoms,
             table,
             testQ,
-            EXCLUDED_VOLUME_L
+            MULTIPOLE_L
         );
 
         const auto& zeroCoefficients =
@@ -770,17 +808,143 @@ std::vector<float> get_multipole_intensities(
 }
 
 
-std::vector<float> get_positions()
+emscripten::val get_positions_view()
 {
-    return calculator.get_positions();
+    const auto& data = calculator.get_positions();
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
 }
 
-
-std::vector<float> get_amplitudes()
+emscripten::val get_amplitudes_view()
 {
-    return calculator.get_amplitudes();
+    const auto& data = calculator.get_amplitudes();
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
 }
 
+emscripten::val get_multipole_gpu_positions_view()
+{
+    const auto& data = scatteringModel.multipole_gpu_positions();
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
+}
+
+emscripten::val get_multipole_gpu_harmonics_view()
+{
+    const auto& data = scatteringModel.multipole_gpu_harmonics();
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
+}
+emscripten::val get_excluded_volume_gpu_radial_distances_view()
+{
+    const auto& data = excludedVolumeGpuInputs.radialDistances;
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
+}
+
+emscripten::val get_excluded_volume_gpu_volumes_view()
+{
+    const auto& data = excludedVolumeGpuInputs.volumes;
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
+}
+
+emscripten::val get_excluded_volume_gpu_volume_coefficients_view()
+{
+    const auto& data = excludedVolumeGpuInputs.volumeCoefficients;
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<float*>(data.data())
+        )
+    );
+}
+
+emscripten::val get_excluded_volume_gpu_atom_indices_view()
+{
+    const auto& data = excludedVolumeGpuInputs.atomIndices;
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            data.size(),
+            const_cast<std::uint32_t*>(data.data())
+        )
+    );
+}
+
+// emscripten::val get_excluded_volume_gpu_harmonics_view()
+// {
+//     const auto& data = excludedVolumeGpuInputs.harmonics;
+
+//     return emscripten::val(
+//         emscripten::typed_memory_view(
+//             data.size(),
+//             const_cast<float*>(data.data())
+//         )
+//     );
+// }
+
+void set_excluded_volume_gpu_coefficients(
+    const std::vector<float>& coefficients,
+    std::size_t qCount,
+    int L
+)
+{
+    excludedVolumeModel.set_coefficients_from_positive(
+        coefficients,
+        qCount,
+        L
+    );
+
+    hydrationCombinedTermsPrepared = false;
+}
+
+void set_multipole_gpu_coefficients(
+    const std::vector<float>& coefficients,
+    std::size_t qCount,
+    int L)
+{
+    scatteringModel.set_multipoles_from_positive(
+        coefficients,
+        qCount,
+        L
+    );
+
+    // These terms depend on the atomic coefficients, so they
+    // must be prepared again after the GPU coefficients arrive.
+    hydrationCombinedTermsPrepared = false;
+}
 
 EMSCRIPTEN_BINDINGS(saxs)
 {
@@ -792,12 +956,11 @@ EMSCRIPTEN_BINDINGS(saxs)
         &prepare_debye_gpu);
 
     emscripten::function(
-        "get_positions",
-        &get_positions);
-
+        "get_positions_view", 
+        &get_positions_view);
     emscripten::function(
-        "get_amplitudes",
-        &get_amplitudes);
+        "get_amplitudes_view", 
+        &get_amplitudes_view);
 
     emscripten::function(
         "get_multipole_intensities",
@@ -819,5 +982,46 @@ EMSCRIPTEN_BINDINGS(saxs)
     emscripten::function(
         "get_multipole_L",
         &get_multipole_L
+    );
+    emscripten::function(
+        "get_multipole_gpu_positions_view",
+        &get_multipole_gpu_positions_view
+    );
+
+    emscripten::function(
+        "get_multipole_gpu_harmonics_view",
+        &get_multipole_gpu_harmonics_view
+    );
+
+    emscripten::function(
+        "set_multipole_gpu_coefficients",
+        &set_multipole_gpu_coefficients
+    );
+    emscripten::function(
+        "get_excluded_volume_gpu_radial_distances_view",
+        &get_excluded_volume_gpu_radial_distances_view
+    );
+
+    emscripten::function(
+        "get_excluded_volume_gpu_volumes_view",
+        &get_excluded_volume_gpu_volumes_view
+    );
+
+    emscripten::function(
+        "get_excluded_volume_gpu_volume_coefficients_view",
+        &get_excluded_volume_gpu_volume_coefficients_view
+    );
+
+    // emscripten::function(
+    //     "get_excluded_volume_gpu_harmonics_view",
+    //     &get_excluded_volume_gpu_harmonics_view
+    // );
+    emscripten::function(
+        "get_excluded_volume_gpu_atom_indices_view",
+        &get_excluded_volume_gpu_atom_indices_view
+    );
+    emscripten::function(
+        "set_excluded_volume_gpu_coefficients",
+        &set_excluded_volume_gpu_coefficients
     );
 }

@@ -350,7 +350,7 @@ export class DebyeGPU {
         // Temporary conservative batch limit while testing.
         const maxBatchSize = Math.min(
             this.getMaxQBatchSize(),
-            this.atomCount > 5000 ? 1 : 100
+            this.atomCount > 5000 ? 4 : 100
         );
 
         const iTileCount = Math.ceil(this.atomCount / 64);

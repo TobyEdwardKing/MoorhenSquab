@@ -336,8 +336,10 @@ void ScatteringModel::compute_multipoles(
 
     multipoles_.clear();
     multipoles_.resize(qGrid.size());
+
     double besselTimeMs = 0.0;
     double coefficientLoopTimeMs = 0.0;
+
     for (auto& coefficients : multipoles_)
     {
         coefficients.resize(
@@ -345,11 +347,12 @@ void ScatteringModel::compute_multipoles(
             std::complex<double>(0.0, 0.0)
         );
     }
-    // using Clock = std::chrono::steady_clock;
 
-
+    // ------------------------------------------------------------
     // Calculate all spherical Bessel orders into an existing buffer.
     // The buffer is allocated once and reused for every atom/q pair.
+    // ------------------------------------------------------------
+
     const auto sphericalBesselAll =
         [](int maxL, double x, std::vector<double>& result)
     {
@@ -428,8 +431,11 @@ void ScatteringModel::compute_multipoles(
     // ------------------------------------------------------------
     // Precompute spherical harmonics for every atom.
     // These depend on atom position, not q.
+    //
+    // Only m >= 0 is required. Negative-m harmonics are not needed
+    // because their coefficients will be reconstructed afterwards.
     // ------------------------------------------------------------
-
+    auto harmonicStart = std::chrono::high_resolution_clock::now();
     std::vector<std::vector<std::complex<double>>> atomHarmonics(
         atoms.size(),
         std::vector<std::complex<double>>(
@@ -462,7 +468,7 @@ void ScatteringModel::compute_multipoles(
 
         for (int l = 0; l <= L; ++l)
         {
-            for (int m = -l; m <= l; ++m)
+            for (int m = 0; m <= l; ++m)
             {
                 const int index = lm_index(l, m);
 
@@ -471,7 +477,12 @@ void ScatteringModel::compute_multipoles(
             }
         }
     }
+    auto harmonicEnd = std::chrono::high_resolution_clock::now();
 
+    const double harmonicTimeMs =
+        std::chrono::duration<double, std::milli>(
+            harmonicEnd - harmonicStart
+        ).count();
 
     // ------------------------------------------------------------
     // Allocate the Bessel buffer once.
@@ -480,9 +491,13 @@ void ScatteringModel::compute_multipoles(
 
     std::vector<double> bessel(L + 1, 0.0);
 
+
+    // ------------------------------------------------------------
     // Precompute i^l for every angular order.
     // The values repeat in a cycle of four:
     // 1, i, -1, -i.
+    // ------------------------------------------------------------
+
     std::vector<std::complex<double>> phases(L + 1);
 
     for (int l = 0; l <= L; ++l)
@@ -506,6 +521,7 @@ void ScatteringModel::compute_multipoles(
                 break;
         }
     }
+
 
     // ------------------------------------------------------------
     // q loop
@@ -546,8 +562,7 @@ void ScatteringModel::compute_multipoles(
             }
             else if (table.contains_element(atom.element))
             {
-                ff =
-                    &table.get_element(atom.element);
+                ff = &table.get_element(atom.element);
             }
             else
             {
@@ -558,34 +573,39 @@ void ScatteringModel::compute_multipoles(
 
 
             // ----------------------------------------------------
-            // Calculate all spherical Bessel orders into the
-            // existing buffer.
+            // Calculate all spherical Bessel orders.
             // ----------------------------------------------------
 
-            // auto besselStart = Clock::now();
+            auto besselStart = std::chrono::high_resolution_clock::now();
 
             sphericalBesselAll(L, q * r, bessel);
-            // besselTimeMs += std::chrono::duration<double, std::milli>(
-            //     Clock::now() - besselStart
-            // ).count();
+
+            auto besselEnd = std::chrono::high_resolution_clock::now();
+
+            besselTimeMs +=
+                std::chrono::duration<double, std::milli>(
+                    besselEnd - besselStart
+                ).count();
+
 
             // ----------------------------------------------------
-            // l loop
+            // l and m loops.
+            // Only calculate non-negative m.
             // ----------------------------------------------------
-            // auto coefficientStart = Clock::now();
+
+            auto coefficientStart = std::chrono::high_resolution_clock::now();
 
             for (int l = 0; l <= L; ++l)
             {
                 const double jl = bessel[l];
 
-                const std::complex<double>& phase = phases[l];
+                const std::complex<double>& phase =
+                    phases[l];
 
+                const std::complex<double> prefactor =
+                    4.0 * PI * phase * f * jl;
 
-                // ------------------------------------------------
-                // m loop
-                // ------------------------------------------------
-
-                for (int m = -l; m <= l; ++m)
+                for (int m = 0; m <= l; ++m)
                 {
                     const int index = lm_index(l, m);
 
@@ -593,19 +613,50 @@ void ScatteringModel::compute_multipoles(
                         atomHarmonics[ia][index];
 
                     coefficients[index] +=
-                        4.0 * PI *
-                        phase *
-                        f *
-                        jl *
-                        std::conj(Y);
+                        prefactor * std::conj(Y);
                 }
             }
-            // coefficientLoopTimeMs += std::chrono::duration<double, std::milli>(
-            //     Clock::now() - coefficientStart
-            // ).count();
+
+            auto coefficientEnd = std::chrono::high_resolution_clock::now();
+
+            coefficientLoopTimeMs +=
+                std::chrono::duration<double, std::milli>(
+                    coefficientEnd - coefficientStart
+                ).count();
+        }
+
+
+        // --------------------------------------------------------
+        // Reconstruct negative-m coefficients.
+        // This must happen after every atom has contributed.
+        //
+        // The (-1)^(l+m) sign accounts for the i^l phase factor
+        // in the multipole coefficient definition.
+        // --------------------------------------------------------
+
+        for (int l = 0; l <= L; ++l)
+        {
+            for (int m = 1; m <= l; ++m)
+            {
+                const int positiveIndex =
+                    lm_index(l, m);
+
+                const int negativeIndex =
+                    lm_index(l, -m);
+
+                const double sign =
+                    ((l + m) % 2 == 0) ? 1.0 : -1.0;
+
+                coefficients[negativeIndex] =
+                    sign * std::conj(coefficients[positiveIndex]);
+            }
         }
     }
 
+
+    // ------------------------------------------------------------
+    // Summary
+    // ------------------------------------------------------------
 
     std::cout
         << "Atomic multipoles calculated:\n"
@@ -625,13 +676,268 @@ void ScatteringModel::compute_multipoles(
         << cx << ", "
         << cy << ", "
         << cz << ")\n";
-        // std::cout << "[Timing] Atomic Bessel calculations: "
-        // << besselTimeMs << " ms\n";
 
-        // std::cout << "[Timing] Atomic coefficient loops: "
-        // << coefficientLoopTimeMs << " ms\n";
+    std::cout << "[Timing] Atomic harmonic preparation: "
+          << harmonicTimeMs << " ms\n";
+
+    std::cout << "[Timing] Atomic Bessel calculations: "
+            << besselTimeMs << " ms\n";
+
+    std::cout << "[Timing] Atomic coefficient accumulation: "
+            << coefficientLoopTimeMs << " ms\n";
 }
 
+
+// ============================================================================
+// Prepare GPU multipole inputs
+// ============================================================================
+
+void ScatteringModel::prepare_multipole_gpu_inputs(
+    const std::vector<AtomData>& atoms,
+    int L)
+{
+    if (atoms.empty())
+    {
+        throw std::runtime_error(
+            "Cannot prepare GPU multipoles: no atoms supplied."
+        );
+    }
+
+    if (L < 0 || L > 64)
+    {
+        throw std::invalid_argument(
+            "GPU multipole L must be between 0 and 64."
+        );
+    }
+
+    const std::size_t atomCount = atoms.size();
+    const std::size_t positiveCount =
+        static_cast<std::size_t>((L + 1) * (L + 2) / 2);
+
+    multipoleGpuPositions_.resize(atomCount * 3);
+    multipoleGpuHarmonics_.resize(
+        atomCount * positiveCount * 2
+    );
+
+    // Use exactly the same arithmetic-mean centre as the CPU
+    // multipole implementation.
+    double cx = 0.0;
+    double cy = 0.0;
+    double cz = 0.0;
+
+    for (const auto& atom : atoms)
+    {
+        cx += atom.x;
+        cy += atom.y;
+        cz += atom.z;
+    }
+
+    cx /= static_cast<double>(atomCount);
+    cy /= static_cast<double>(atomCount);
+    cz /= static_cast<double>(atomCount);
+
+    for (std::size_t ia = 0; ia < atomCount; ++ia)
+    {
+        const auto& atom = atoms[ia];
+
+        const double x = static_cast<double>(atom.x) - cx;
+        const double y = static_cast<double>(atom.y) - cy;
+        const double z = static_cast<double>(atom.z) - cz;
+
+        const double r = std::sqrt(x * x + y * y + z * z);
+
+        multipoleGpuPositions_[ia * 3 + 0] =
+            static_cast<float>(x);
+
+        multipoleGpuPositions_[ia * 3 + 1] =
+            static_cast<float>(y);
+
+        multipoleGpuPositions_[ia * 3 + 2] =
+            static_cast<float>(z);
+
+        double theta = 0.0;
+        double phi = 0.0;
+
+        if (r > 1.0e-12)
+        {
+            theta = std::acos(
+                std::max(-1.0, std::min(1.0, z / r))
+            );
+
+            phi = std::atan2(y, x);
+        }
+
+        for (int l = 0; l <= L; ++l)
+        {
+            for (int m = 0; m <= l; ++m)
+            {
+                const std::size_t packedIndex =
+                    static_cast<std::size_t>(
+                        l * (l + 1) / 2 + m
+                    );
+
+                const std::complex<double> Y =
+                    spherical_harmonic(l, m, theta, phi);
+
+                const std::size_t outputIndex =
+                    (packedIndex * atomCount + ia) * 2;
+
+                multipoleGpuHarmonics_[outputIndex + 0] =
+                    static_cast<float>(Y.real());
+
+                multipoleGpuHarmonics_[outputIndex + 1] =
+                    static_cast<float>(Y.imag());
+            }
+        }
+    }
+
+    multipoleGpuL_ = L;
+    multipoleGpuAtomCount_ = atomCount;
+
+    std::cout
+        << "GPU multipole inputs prepared:\n"
+        << "  Atoms: " << atomCount << "\n"
+        << "  L: " << L << "\n"
+        << "  Positive-m coefficients per atom: "
+        << positiveCount << "\n"
+        << "  Position floats: "
+        << multipoleGpuPositions_.size() << "\n"
+        << "  Harmonic floats: "
+        << multipoleGpuHarmonics_.size() << "\n";
+}
+
+
+// ============================================================================
+// GPU multipole input accessors
+// ============================================================================
+
+const std::vector<float>&
+ScatteringModel::multipole_gpu_positions() const
+{
+    return multipoleGpuPositions_;
+}
+
+
+const std::vector<float>&
+ScatteringModel::multipole_gpu_harmonics() const
+{
+    return multipoleGpuHarmonics_;
+}
+
+
+// ============================================================================
+// Store GPU-calculated positive-m coefficients
+// ============================================================================
+
+void ScatteringModel::set_multipoles_from_positive(
+    const std::vector<float>& coefficients,
+    std::size_t qCount,
+    int L)
+{
+    if (L < 0 || L > 64)
+    {
+        throw std::invalid_argument(
+            "Invalid L supplied for GPU multipoles."
+        );
+    }
+
+    if (multipoleGpuL_ != L)
+    {
+        throw std::runtime_error(
+            "GPU multipole L does not match prepared input L."
+        );
+    }
+
+    if (multipoleGpuAtomCount_ == 0)
+    {
+        throw std::runtime_error(
+            "GPU multipole inputs have not been prepared."
+        );
+    }
+
+    const std::size_t positiveCount =
+        static_cast<std::size_t>((L + 1) * (L + 2) / 2);
+
+    const std::size_t fullCount =
+        static_cast<std::size_t>((L + 1) * (L + 1));
+
+    const std::size_t expectedSize =
+        qCount * positiveCount * 2;
+
+    if (coefficients.size() != expectedSize)
+    {
+        throw std::runtime_error(
+            "GPU multipole coefficient array has the wrong size."
+        );
+    }
+
+    multipoles_.assign(
+        qCount,
+        std::vector<std::complex<double>>(
+            fullCount,
+            {0.0, 0.0}
+        )
+    );
+
+    for (std::size_t iq = 0; iq < qCount; ++iq)
+    {
+        auto& row = multipoles_[iq];
+
+        for (int l = 0; l <= L; ++l)
+        {
+            for (int m = 0; m <= l; ++m)
+            {
+                const std::size_t packedIndex =
+                    static_cast<std::size_t>(
+                        l * (l + 1) / 2 + m
+                    );
+
+                const std::size_t inputIndex =
+                    (iq * positiveCount + packedIndex) * 2;
+
+                const std::complex<double> value(
+                    coefficients[inputIndex + 0],
+                    coefficients[inputIndex + 1]
+                );
+
+                if (!std::isfinite(value.real()) ||
+                    !std::isfinite(value.imag()))
+                {
+                    throw std::runtime_error(
+                        "GPU multipoles contain a non-finite coefficient."
+                    );
+                }
+
+                const int positiveFullIndex =
+                    lm_index(l, m);
+
+                row[positiveFullIndex] = value;
+
+                // Reconstruct negative m using the existing
+                // convention from compute_multipoles().
+                if (m > 0)
+                {
+                    const int negativeFullIndex =
+                        lm_index(l, -m);
+
+                    const double sign =
+                        ((l + m) % 2 == 0) ? 1.0 : -1.0;
+
+                    row[negativeFullIndex] =
+                        sign * std::conj(value);
+                }
+            }
+        }
+    }
+
+    L_ = L;
+
+    std::cout
+        << "GPU atomic multipoles stored:\n"
+        << "  q points: " << qCount << "\n"
+        << "  L: " << L << "\n"
+        << "  Full coefficients per q: " << fullCount << "\n";
+}
 
 
 // ============================================================================

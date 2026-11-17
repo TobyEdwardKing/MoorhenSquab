@@ -14,6 +14,20 @@ struct ComplexCoefficient
     std::complex<double> value{0.0, 0.0};
 };
 
+struct ExcludedVolumeGPUInputs
+{
+    std::vector<float> radialDistances;
+    std::vector<float> volumes;
+    std::vector<float> volumeCoefficients;
+
+    // Maps each excluded-volume atom to its index
+    // in the original atomic GPU input arrays.
+    std::vector<std::uint32_t> atomIndices;
+
+    int atomCount = 0;
+    int L = 0;
+};
+
 
 class ExcludedVolumeModel
 {
@@ -41,6 +55,18 @@ public:
     coefficients() const;
 
 
+    ExcludedVolumeGPUInputs prepare_gpu_inputs(
+        const std::vector<AtomData>& atoms,
+        const FormFactorTable& table,
+        int L,
+        double radiusAdjustmentFraction = 0.0
+    ) const;
+    
+    void set_coefficients_from_positive(
+        const std::vector<float>& positiveCoefficients,
+        std::size_t qCount,
+        int L
+    );
 private:
 
     int L_ = 0;

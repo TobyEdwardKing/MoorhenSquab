@@ -49,9 +49,8 @@ public:
 
 
     // WebGPU data export.
-    std::vector<float> get_positions() const;
-
-    std::vector<float> get_amplitudes() const;
+    const std::vector<float>& get_positions() const;
+    const std::vector<float>& get_amplitudes() const;
 
 
     // Number of atoms represented in the GPU buffers

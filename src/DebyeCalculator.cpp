@@ -228,16 +228,12 @@ void DebyeCalculator::prepare_buffers(
 
 // These two functions are the WASM -> JavaScript boundary.
 // They return copies that Emscripten can safely expose.
-
-std::vector<float> DebyeCalculator::get_positions() const
+const std::vector<float>& DebyeCalculator::get_positions() const
 {
     return positions;
 }
 
-
-// std::vector<float> DebyeCalculator::get_form_factors() const
-std::vector<float> DebyeCalculator::get_amplitudes() const
-
+const std::vector<float>& DebyeCalculator::get_amplitudes() const
 {
     return amplitudes;
 }

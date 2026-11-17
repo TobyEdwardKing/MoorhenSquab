@@ -46,6 +46,26 @@ public:
         int L
     );
 
+    // Prepare the coordinate and spherical-harmonic data required
+    // by the GPU multipole calculation.
+    void prepare_multipole_gpu_inputs(
+        const std::vector<AtomData>& atoms,
+        int L
+    );
+
+    const std::vector<float>& multipole_gpu_positions() const;
+
+    const std::vector<float>& multipole_gpu_harmonics() const;
+
+    // Accept GPU-calculated coefficients for m >= 0.
+    // Input layout:
+    // [q][packed positive lm][real, imag]
+    void set_multipoles_from_positive(
+        const std::vector<float>& coefficients,
+        std::size_t qCount,
+        int L
+    );
+
     // Calculate I_aa(q) using only terms with l <= maxL.
     //
     // The multipoles themselves may have been calculated at a
@@ -99,6 +119,17 @@ private:
     std::vector<
         std::vector<std::complex<double>>
     > multipoles_;
+
+    // Centred atom coordinates, packed xyz.
+    std::vector<float> multipoleGpuPositions_;
+
+    // Positive-m spherical harmonics, packed as interleaved
+    // real/imaginary values:
+    // [packed positive lm][atom][real, imag]
+    std::vector<float> multipoleGpuHarmonics_;
+
+    int multipoleGpuL_ = -1;
+    std::size_t multipoleGpuAtomCount_ = 0;
 };
 
 #endif
