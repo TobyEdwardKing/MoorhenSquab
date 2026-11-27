@@ -1,10 +1,10 @@
 #include "DebyeCalculator.hpp"
-
+#include <limits>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 #include "scatteringModel.hpp"
-
+#include <unordered_map>
 // void DebyeCalculator::prepare_buffers(
 //     const std::vector<AtomData>& atoms,
 //     const FormFactorTable& table,
@@ -129,95 +129,164 @@
 //     }
 // }
 
+void DebyeCalculator::prepare_positions(
+    const std::vector<AtomData>& atoms)
+{
+    positions.clear();
+    positions.reserve(atoms.size() * 3);
 
-void DebyeCalculator::prepare_buffers(
+    for (const auto& atom : atoms) {
+        positions.push_back(static_cast<float>(atom.x));
+        positions.push_back(static_cast<float>(atom.y));
+        positions.push_back(static_cast<float>(atom.z));
+    }
+}
+
+void DebyeCalculator::prepare_amplitudes(
     const std::vector<AtomData>& atoms,
     const FormFactorTable& table,
     const std::vector<float>& qValues)
 {
-    positions.clear();
-    amplitudes.clear();
+    const std::size_t atomCount = atoms.size();
+    const std::size_t qCount = qValues.size();
 
     // ------------------------------------------------------------
-    // Positions are independent of q.
+    // Resolve each atom to its form factor once.
+    //
+    // Assign each unique FormFactor a compact index so that the
+    // form-factor equation only needs evaluating once per unique
+    // form factor per q value.
     // ------------------------------------------------------------
 
-    positions.reserve(atoms.size() * 3);
+    std::vector<const FormFactor*> atomFormFactors(atomCount);
 
-    for (const auto& atom : atoms) {
+    std::unordered_map<const FormFactor*, std::size_t>
+        formFactorIndices;
 
-        positions.push_back(
-            static_cast<float>(atom.x)
-        );
+    std::vector<const FormFactor*> uniqueFormFactors;
 
-        positions.push_back(
-            static_cast<float>(atom.y)
-        );
+    formFactorIndices.reserve(atomCount);
+    uniqueFormFactors.reserve(atomCount);
 
-        positions.push_back(
-            static_cast<float>(atom.z)
-        );
+    std::vector<std::size_t> atomTypeIndices(
+        atomCount,
+        std::numeric_limits<std::size_t>::max()
+    );
+
+    for (std::size_t i = 0; i < atomCount; ++i)
+    {
+        const auto& atom = atoms[i];
+
+        const FormFactor* ff = nullptr;
+
+        // Preserve the existing atom-type priority.
+        if (!atom.atomType.empty() &&
+            table.contains_atom_type(atom.atomType))
+        {
+            ff = &table.get_atom_type(atom.atomType);
+        }
+        else if (table.contains_element(atom.element))
+        {
+            ff = &table.get_element(atom.element);
+        }
+
+        atomFormFactors[i] = ff;
+
+        // Unknown form factors remain zero-amplitude atoms,
+        // matching the existing implementation.
+        if (ff == nullptr)
+            continue;
+
+        auto [it, inserted] =
+            formFactorIndices.emplace(
+                ff,
+                uniqueFormFactors.size()
+            );
+
+        if (inserted)
+        {
+            uniqueFormFactors.push_back(ff);
+        }
+
+        atomTypeIndices[i] = it->second;
     }
 
-
     // ------------------------------------------------------------
-    // Calculate scattering amplitudes separately for every q.
+    // Allocate the final q-major amplitude array.
     //
-    // Layout:
-    //
+    // Layout remains:
     // amplitudes[qIndex * atomCount + atomIndex]
     // ------------------------------------------------------------
 
-    amplitudes.reserve(
-        qValues.size() * atoms.size()
+    amplitudes.resize(qCount * atomCount);
+
+    // Temporary amplitudes for unique form factors.
+    std::vector<double> uniqueAmplitudes(
+        uniqueFormFactors.size()
     );
 
-    ScatteringModel model;
+    // ------------------------------------------------------------
+    // Calculate amplitudes for each q.
+    // ------------------------------------------------------------
 
-    for (size_t qIndex = 0; qIndex < qValues.size(); ++qIndex) {
-
+    for (std::size_t qIndex = 0; qIndex < qCount; ++qIndex)
+    {
         const double q =
             static_cast<double>(qValues[qIndex]);
 
-        model.compute_amplitudes(
-            atoms,
-            table,
-            q
-        );
-
-        const auto& atomAmplitudes =
-            model.amplitudes();
-
-        if (atomAmplitudes.size() != atoms.size()) {
-
-            throw std::runtime_error(
-                "ScatteringModel returned an unexpected "
-                "number of amplitudes."
-            );
+        // Evaluate each unique form factor only once.
+        for (std::size_t typeIndex = 0;
+             typeIndex < uniqueFormFactors.size();
+             ++typeIndex)
+        {
+            uniqueAmplitudes[typeIndex] =
+                uniqueFormFactors[typeIndex]->evaluate(q);
         }
 
-        for (const double amplitude : atomAmplitudes) {
+        const std::size_t qOffset =
+            qIndex * atomCount;
 
-            amplitudes.push_back(
-                static_cast<float>(amplitude)
-            );
+        // Populate the full atom amplitude array.
+        for (std::size_t atomIndex = 0;
+             atomIndex < atomCount;
+             ++atomIndex)
+        {
+            const std::size_t typeIndex =
+                atomTypeIndices[atomIndex];
+
+            if (typeIndex ==
+                std::numeric_limits<std::size_t>::max())
+            {
+                amplitudes[qOffset + atomIndex] = 0.0f;
+            }
+            else
+            {
+                amplitudes[qOffset + atomIndex] =
+                    static_cast<float>(
+                        uniqueAmplitudes[typeIndex]
+                    );
+            }
         }
     }
 
-
     std::cout
         << "Protein atoms: "
-        << atoms.size()
+        << atomCount
         << "\n";
 
     std::cout
         << "q values: "
-        << qValues.size()
+        << qCount
+        << "\n";
+
+    std::cout
+        << "Unique form factors: "
+        << uniqueFormFactors.size()
         << "\n";
 
     std::cout
         << "GPU scatterers: "
-        << atoms.size()
+        << atomCount
         << "\n";
 
     std::cout

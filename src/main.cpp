@@ -40,16 +40,35 @@ struct HydrationCombinedTerms
 std::vector<HydrationCombinedTerms> hydrationCombinedTerms;
 double preparedSolventDensity = 0.0;
 bool hydrationCombinedTermsPrepared = false;
-
+std::vector<float> hydrationCombinedIntensityBuffer;
 
 void prepare_hydration_combined_multipole_terms(double solventDensity)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto totalStart = Clock::now();
+
+    auto reportStage = [](const char* stage, Clock::time_point start)
+    {
+        const double elapsedMs =
+            std::chrono::duration<double, std::milli>(
+                Clock::now() - start
+            ).count();
+
+        std::cout
+            << "[Timing] " << stage << ": "
+            << std::fixed << std::setprecision(2)
+            << elapsedMs << " ms\n";
+    };
+
+    const auto inputStart = Clock::now();
+
     if (!std::isfinite(solventDensity))
         throw std::runtime_error("Solvent density must be finite");
 
     const auto& atomic = scatteringModel.multipoles();
     const auto& excluded = excludedVolumeModel.coefficients();
     const auto& hydration = hydrationShell.coefficients();
+    reportStage("Hydration terms: input access", inputStart);
 
     if (atomic.empty() ||
         excluded.size() != atomic.size() ||
@@ -59,6 +78,8 @@ void prepare_hydration_combined_multipole_terms(double solventDensity)
             "Atomic, excluded-volume and hydration q-grid sizes do not match"
         );
     }
+
+    const auto calculationStart = Clock::now();
 
     constexpr double WATER_FORM_FACTOR_AT_ZERO = 10.0;
 
@@ -102,9 +123,10 @@ void prepare_hydration_combined_multipole_terms(double solventDensity)
 
         hydrationCombinedTerms.push_back(terms);
     }
-
+    reportStage("Hydration terms: q/multipole calculation", calculationStart);
     preparedSolventDensity = solventDensity;
     hydrationCombinedTermsPrepared = true;
+    reportStage("Hydration terms: total preparation", totalStart);
 }
 
 std::vector<float> get_combined_multipole_intensities(
@@ -164,7 +186,7 @@ std::vector<float> get_combined_multipole_intensities(
 }
 
 
-std::vector<float> get_hydration_combined_multipole_intensities(
+void calculate_hydration_combined_multipole_intensities(
     double solventDensity,
     double shellContrast,
     double radiusAdjustmentFraction
@@ -201,11 +223,15 @@ std::vector<float> get_hydration_combined_multipole_intensities(
     const double rho = solventDensity;
     const double shell = shellContrast;
 
-    std::vector<float> intensities;
-    intensities.reserve(hydrationCombinedTerms.size());
+    // Resize the existing buffer rather than allocating a new vector.
+    hydrationCombinedIntensityBuffer.resize(
+        hydrationCombinedTerms.size()
+    );
 
-    for (const auto& terms : hydrationCombinedTerms)
+    for (size_t i = 0; i < hydrationCombinedTerms.size(); ++i)
     {
+        const auto& terms = hydrationCombinedTerms[i];
+
         const double intensity =
             terms.atomicPower
             + rho * rho * G * G * terms.excludedPower
@@ -214,12 +240,43 @@ std::vector<float> get_hydration_combined_multipole_intensities(
             + 2.0 * shell * terms.atomicHydrationCross
             - 2.0 * rho * G * shell * terms.excludedHydrationCross;
 
-        intensities.push_back(
-            static_cast<float>(intensity / FOUR_PI)
-        );
+        hydrationCombinedIntensityBuffer[i] =
+            static_cast<float>(intensity / FOUR_PI);
     }
+}
 
-    return intensities;
+std::vector<float> get_hydration_combined_multipole_intensities(
+    double solventDensity,
+    double shellContrast,
+    double radiusAdjustmentFraction
+)
+{
+    calculate_hydration_combined_multipole_intensities(
+        solventDensity,
+        shellContrast,
+        radiusAdjustmentFraction
+    );
+
+    return hydrationCombinedIntensityBuffer;
+}
+emscripten::val get_hydration_combined_multipole_intensities_view(
+    double solventDensity,
+    double shellContrast,
+    double radiusAdjustmentFraction
+)
+{
+    calculate_hydration_combined_multipole_intensities(
+        solventDensity,
+        shellContrast,
+        radiusAdjustmentFraction
+    );
+
+    return emscripten::val(
+        emscripten::typed_memory_view(
+            hydrationCombinedIntensityBuffer.size(),
+            hydrationCombinedIntensityBuffer.data()
+        )
+    );
 }
 
 static int selectedMultipoleL = 0;
@@ -667,111 +724,146 @@ void prepare_debye_gpu(
      * This must follow the q=0 diagnostic because that diagnostic
      * overwrites the shell's stored coefficients.
      */
-    const auto hydrationMultipolesStart = Clock::now();
+/*
+ * Full-grid direct hydration calculation is retained only as a
+ * debug reference. It is deliberately performed before the
+ * production interpolation calculation, because both overwrite
+ * hydrationShell.coefficients().
+ */
+    if (debug)
+    {
+        const auto hydrationDirectStart = Clock::now();
+
+        hydrationShell.compute_multipoles(
+            hydrationPoints,
+            table,
+            qGrid,
+            hydrationCentre,
+            MULTIPOLE_L,
+            false
+        );
+
+        reportStage(
+            "Full-grid direct hydration reference",
+            hydrationDirectStart
+        );
+    }
+
+    /*
+    * Production hydration multipoles.
+    * Interpolate across the requested q-grid using the existing
+    * interpolation implementation.
+    */
+    const auto hydrationInterpolationStart = Clock::now();
+
     hydrationShell.compute_multipoles(
         hydrationPoints,
         table,
         qGrid,
         hydrationCentre,
-        MULTIPOLE_L
+        MULTIPOLE_L,
+        true
     );
-    reportStage("Full-grid hydration multipoles", hydrationMultipolesStart);
-    if (debug)
-    {
-        hydrationShell.validate_interpolation(
-            hydrationPoints,
-            qGrid,
-            hydrationCentre,
-            25
-        );
-    
 
-        const double diagnosticSolventDensity = 0.334;
-
-        const std::vector<double> diagnosticShellContrasts = {
-            0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03
-        };
-
-        for (double contrast : diagnosticShellContrasts)
+    reportStage(
+        "Full-grid interpolated hydration multipoles",
+        hydrationInterpolationStart
+    );
+        if (debug)
         {
-            std::cout
-                << "\nValidating combined intensity interpolation"
-                << " for shell contrast = " << contrast << " e-/A^3\n";
-
-            hydrationShell.validate_combined_intensity_interpolation(
+            hydrationShell.validate_interpolation(
                 hydrationPoints,
                 qGrid,
                 hydrationCentre,
-                scatteringModel.multipoles(),
-                excludedVolumeModel.coefficients(),
-                diagnosticSolventDensity,
-                contrast,
-                0.0, // radius adjustment fraction
                 25
             );
+        
+
+            const double diagnosticSolventDensity = 0.334;
+
+            const std::vector<double> diagnosticShellContrasts = {
+                0.0, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03
+            };
+
+            for (double contrast : diagnosticShellContrasts)
+            {
+                std::cout
+                    << "\nValidating combined intensity interpolation"
+                    << " for shell contrast = " << contrast << " e-/A^3\n";
+
+                hydrationShell.validate_combined_intensity_interpolation(
+                    hydrationPoints,
+                    qGrid,
+                    hydrationCentre,
+                    scatteringModel.multipoles(),
+                    excludedVolumeModel.coefficients(),
+                    diagnosticSolventDensity,
+                    contrast,
+                    0.0, // radius adjustment fraction
+                    25
+                );
+            }
         }
-    }
 
-    const auto& fullHydrationCoefficients =
-        hydrationShell.coefficients();
+        const auto& fullHydrationCoefficients =
+            hydrationShell.coefficients();
 
-    if (fullHydrationCoefficients.size() != qGrid.size())
-    {
-        throw std::runtime_error(
-            "Hydration-shell q-grid size does not match requested q-grid"
-        );
-    }
-
-    const std::size_t expectedHydrationCoefficientCount =
-        (MULTIPOLE_L + 1) * (MULTIPOLE_L + 1);
-
-    for (std::size_t i = 0;
-         i < fullHydrationCoefficients.size();
-         ++i)
-    {
-        if (fullHydrationCoefficients[i].size() !=
-            expectedHydrationCoefficientCount)
+        if (fullHydrationCoefficients.size() != qGrid.size())
         {
             throw std::runtime_error(
-                "Incorrect hydration-shell coefficient count at q index " +
-                std::to_string(i)
+                "Hydration-shell q-grid size does not match requested q-grid"
             );
         }
-    }
 
-    std::cout
-        << "Hydration-shell multipoles calculated:\n"
-        << "  Shell points: " << hydrationPoints.size() << "\n"
-        << "  q points: " << fullHydrationCoefficients.size() << "\n"
-        << "  L: " << MULTIPOLE_L << "\n"
-        << "  coefficients per q: "
-        << expectedHydrationCoefficientCount << "\n";
+        const std::size_t expectedHydrationCoefficientCount =
+            (MULTIPOLE_L + 1) * (MULTIPOLE_L + 1);
+
+        for (std::size_t i = 0;
+            i < fullHydrationCoefficients.size();
+            ++i)
+        {
+            if (fullHydrationCoefficients[i].size() !=
+                expectedHydrationCoefficientCount)
+            {
+                throw std::runtime_error(
+                    "Incorrect hydration-shell coefficient count at q index " +
+                    std::to_string(i)
+                );
+            }
+        }
+
+        std::cout
+            << "Hydration-shell multipoles calculated:\n"
+            << "  Shell points: " << hydrationPoints.size() << "\n"
+            << "  q points: " << fullHydrationCoefficients.size() << "\n"
+            << "  L: " << MULTIPOLE_L << "\n"
+            << "  coefficients per q: "
+            << expectedHydrationCoefficientCount << "\n";
 
     /*
-     * Existing GPU Debye calculation remains unchanged.
-     */
-    const auto gpuBufferStart = Clock::now();
-    calculator.prepare_buffers(
-        app.atoms,
-        table,
-        qValues);
-    reportStage("GPU buffer preparation", gpuBufferStart);
-    std::cout << "positions after prepare = "
-              << calculator.get_positions().size()
-              << "\n";
+    * Debye GPU buffers are only required for debug calculations.
+    */
+    // if (debug)
+    // {
+        const auto gpuBufferStart = Clock::now();
 
-    std::cout << "prepare_debye_gpu GPU amplitudes = "
-              << calculator.get_amplitudes().size()
-              << "\n";
+        calculator.prepare_amplitudes(app.atoms, table, qValues);
 
-    std::cout << "prepare_debye_gpu atomic inputs = "
-              << app.atoms.size()
-              << "\n";
+        if (debug) {
+            calculator.prepare_positions(app.atoms);
+        }
 
-    std::cout << "prepare_debye_gpu q values = "
-              << qValues.size()
-              << "\n";
+        reportStage("Debye GPU buffer preparation", gpuBufferStart);
+
+        std::cout << "Debye positions = "
+                << calculator.get_positions().size()
+                << "\n";
+
+        std::cout << "Debye amplitudes = "
+                << calculator.get_amplitudes().size()
+                << "\n";
 }
+// }
 
 
 /*
@@ -974,6 +1066,10 @@ EMSCRIPTEN_BINDINGS(saxs)
     emscripten::function(
         "get_hydration_combined_multipole_intensities",
         &get_hydration_combined_multipole_intensities
+    );
+    emscripten::function(
+        "get_hydration_combined_multipole_intensities_view",
+        &get_hydration_combined_multipole_intensities_view
     );
     emscripten::function(
         "prepare_hydration_combined_multipole_terms",

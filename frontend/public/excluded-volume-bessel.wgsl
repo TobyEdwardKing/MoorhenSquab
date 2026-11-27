@@ -26,37 +26,34 @@ var<storage, read_write> weightedBessel : array<f32>;
 var<uniform> params : Params;
 
 
-// Accurate direct series for small x.
-fn spherical_bessel_series(l: u32, x: f32) -> f32 {
-    if (abs(x) < 1.0e-12) {
-        if (l == 0u) {
-            return 1.0;
-        }
-        return 0.0;
-    }
-
+fn spherical_bessel_small_x(
+    x: f32,
+    maxL: u32,
+    result: ptr<function, array<f32, 65>>
+) {
+    let x2 = x * x;
     var prefactor = 1.0;
 
-    for (var k = 1u; k <= l; k++) {
-        prefactor *= x / f32(2u * k + 1u);
-    }
+    for (var l = 0u; l <= maxL; l++) {
+        var sum = 1.0;
+        var term = 1.0;
 
-    var sum = 1.0;
-    var term = 1.0;
-    let x2 = x * x;
+        for (var k = 1u; k <= 32u; k++) {
+            term *= -x2 /
+                (2.0 * f32(k) * f32(2u * l + 2u * k + 1u));
 
-    for (var k = 1u; k <= 32u; k++) {
-        term *= -x2 /
-            (2.0 * f32(k) * f32(2u * l + 2u * k + 1u));
+            sum += term;
 
-        sum += term;
-
-        if (abs(term) < abs(sum) * 1.0e-7) {
-            break;
+            if (abs(term) < abs(sum) * 1.0e-7) {
+                break;
+            }
         }
-    }
 
-    return prefactor * sum;
+        (*result)[l] = prefactor * sum;
+
+        // Calculate the next order's prefactor from this one.
+        prefactor *= x / f32(2u * l + 3u);
+    }
 }
 
 
@@ -77,10 +74,7 @@ fn spherical_bessel_all(
     }
 
     if (abs(x) < 1.0) {
-        for (var l = 0u; l <= maxL; l++) {
-            (*result)[l] = spherical_bessel_series(l, x);
-        }
-
+        spherical_bessel_small_x(x, maxL, result);
         return;
     }
 

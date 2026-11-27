@@ -11,7 +11,9 @@ export class ExcludedVolumeGPU {
     positiveCount = 0;
 
     private readonly qBatchSize = 4;
-
+    private timestampQuerySet?: GPUQuerySet;
+    private timestampResolveBuffer?: GPUBuffer;
+    private timestampReadBuffer?: GPUBuffer;
     async initialise() {
 
         if (!navigator.gpu) {
@@ -24,7 +26,15 @@ export class ExcludedVolumeGPU {
             throw new Error("No GPU adapter.");
         }
 
-        this.device = await adapter.requestDevice();
+        const requiredFeatures: GPUFeatureName[] = [];
+
+        if (adapter.features.has("timestamp-query")) {
+            requiredFeatures.push("timestamp-query");
+        }
+
+        this.device = await adapter.requestDevice({
+            requiredFeatures,
+        });
 
         const besselShader = await fetch(
             "/excluded-volume-bessel.wgsl"
@@ -184,7 +194,37 @@ export class ExcludedVolumeGPU {
         const nOrders = L + 1;
         const batchCount =
             Math.ceil(qValues.length / this.qBatchSize);
+        const supportsTimestampQuery =
+            this.device.features.has("timestamp-query");
 
+        const timestampCount = batchCount * 4;
+
+        if (supportsTimestampQuery) {
+            this.timestampQuerySet = this.device.createQuerySet({
+                type: "timestamp",
+                count: timestampCount,
+            });
+
+            this.timestampResolveBuffer = this.device.createBuffer({
+                size: timestampCount * 8,
+                usage:
+                    GPUBufferUsage.QUERY_RESOLVE |
+                    GPUBufferUsage.COPY_SRC,
+            });
+
+            this.timestampReadBuffer = this.device.createBuffer({
+                size: timestampCount * 8,
+                usage:
+                    GPUBufferUsage.COPY_DST |
+                    GPUBufferUsage.MAP_READ,
+            });
+        }
+        const mTileSize = 8;
+        // let mTileWorkgroupCount = 0;
+
+        // for (let l = 0; l <= L; l++) {
+        //     mTileWorkgroupCount += Math.ceil((l + 1) / mTileSize);
+        // }
         const result = new Float32Array(outputFloatCount);
 
         const timings = {
@@ -448,8 +488,17 @@ export class ExcludedVolumeGPU {
                 const encoder =
                     this.device.createCommandEncoder();
 
-                const besselPass =
-                    encoder.beginComputePass();
+                const besselPass = encoder.beginComputePass(
+                    supportsTimestampQuery
+                        ? {
+                            timestampWrites: {
+                                querySet: this.timestampQuerySet!,
+                                beginningOfPassWriteIndex: batchNumber * 4,
+                                endOfPassWriteIndex: batchNumber * 4 + 1,
+                            },
+                        }
+                        : {}
+                );
 
                 besselPass.setPipeline(this.besselPipeline);
                 besselPass.setBindGroup(0, besselBindGroup);
@@ -461,8 +510,17 @@ export class ExcludedVolumeGPU {
 
                 besselPass.end();
 
-                const accumulatePass =
-                    encoder.beginComputePass();
+                const accumulatePass = encoder.beginComputePass(
+                    supportsTimestampQuery
+                        ? {
+                            timestampWrites: {
+                                querySet: this.timestampQuerySet!,
+                                beginningOfPassWriteIndex: batchNumber * 4 + 2,
+                                endOfPassWriteIndex: batchNumber * 4 + 3,
+                            },
+                        }
+                        : {}
+                );
 
                 accumulatePass.setPipeline(
                     this.accumulatePipeline
@@ -518,6 +576,74 @@ export class ExcludedVolumeGPU {
                 finalEncoder.finish()
             ]);
 
+            // ------------------------------------------------------------
+            // Resolve GPU timestamps after all batches have been submitted.
+            // ------------------------------------------------------------
+
+            if (
+                supportsTimestampQuery &&
+                this.timestampQuerySet &&
+                this.timestampResolveBuffer &&
+                this.timestampReadBuffer
+            ) {
+                const timingEncoder =
+                    this.device.createCommandEncoder();
+
+                timingEncoder.resolveQuerySet(
+                    this.timestampQuerySet,
+                    0,
+                    timestampCount,
+                    this.timestampResolveBuffer,
+                    0
+                );
+
+                timingEncoder.copyBufferToBuffer(
+                    this.timestampResolveBuffer,
+                    0,
+                    this.timestampReadBuffer,
+                    0,
+                    timestampCount * 8
+                );
+
+                this.device.queue.submit([
+                    timingEncoder.finish()
+                ]);
+
+                await this.timestampReadBuffer.mapAsync(
+                    GPUMapMode.READ
+                );
+
+                const timestamps = new BigUint64Array(
+                    this.timestampReadBuffer.getMappedRange()
+                );
+
+                let besselNanoseconds = 0n;
+                let accumulationNanoseconds = 0n;
+
+                for (let batch = 0; batch < batchCount; batch++) {
+                    const offset = batch * 4;
+
+                    besselNanoseconds +=
+                        timestamps[offset + 1] - timestamps[offset];
+
+                    accumulationNanoseconds +=
+                        timestamps[offset + 3] - timestamps[offset + 2];
+                }
+
+                this.timestampReadBuffer.unmap();
+
+                console.log("[ExcludedVolumeGPU] GPU stage timings:", {
+                    besselGpu:
+                        `${(Number(besselNanoseconds) / 1e6).toFixed(2)} ms`,
+
+                    accumulationGpu:
+                        `${(Number(accumulationNanoseconds) / 1e6).toFixed(2)} ms`,
+
+                    combinedGpu:
+                        `${(Number(besselNanoseconds + accumulationNanoseconds) / 1e6).toFixed(2)} ms`,
+                });
+            }
+
             t = performance.now();
 
             await readBuffer.mapAsync(GPUMapMode.READ);
@@ -549,6 +675,13 @@ export class ExcludedVolumeGPU {
             atomIndexBuffer?.destroy();
             outputBuffer?.destroy();
             readBuffer?.destroy();
+            this.timestampQuerySet?.destroy();
+            this.timestampResolveBuffer?.destroy();
+            this.timestampReadBuffer?.destroy();
+
+            this.timestampQuerySet = undefined;
+            this.timestampResolveBuffer = undefined;
+            this.timestampReadBuffer = undefined;
         }
 
         console.log("[ExcludedVolumeGPU] Timing breakdown:");

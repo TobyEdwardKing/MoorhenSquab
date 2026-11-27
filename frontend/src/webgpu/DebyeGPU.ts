@@ -29,8 +29,12 @@ export class DebyeGPU {
 
     bindGroup!: GPUBindGroup;
 
+    readBuffer!: GPUBuffer;
+
     atomCount = 0;
     qCount = 0;
+    private maxBatchSize = 0;
+
     finalOutputBuffer!: GPUBuffer;
     reductionBindGroup!: GPUBindGroup;
     private amplitudes!: Float32Array;
@@ -121,6 +125,10 @@ export class DebyeGPU {
             );
         }
 
+        // Release buffers from any previous structure.
+        this.destroyCalculationBuffers();
+        this.positionBuffer?.destroy();
+
         // Keep amplitudes in CPU memory.
         // They will be uploaded in smaller q batches during calculation.
         this.amplitudes = amplitudes;
@@ -139,6 +147,8 @@ export class DebyeGPU {
             0,
             positions
         );
+        // Allocate calculation buffers once for this structure.
+        this.createCalculationBuffers();
 
         console.log(
             "positionBuffer",
@@ -179,11 +189,92 @@ export class DebyeGPU {
 
         return maxQ;
     }
+    private destroyCalculationBuffers() {
+        this.qBuffer?.destroy();
+        this.amplitudeBuffer?.destroy();
+        this.outputBuffer?.destroy();
+        this.finalOutputBuffer?.destroy();
+        this.paramBuffer?.destroy();
+        this.readBuffer?.destroy();
+    }
+    private createCalculationBuffers() {
 
+        const iTileCount = Math.ceil(this.atomCount / 64);
 
+        this.maxBatchSize = Math.min(
+            this.getMaxQBatchSize(),
+            100
+        );
+
+        const maxPartialOutputBytes =
+            this.maxBatchSize *
+            iTileCount *
+            Float32Array.BYTES_PER_ELEMENT;
+
+        // Allocate reusable buffers.
+
+        this.qBuffer = this.device.createBuffer({
+            size: this.maxBatchSize * Float32Array.BYTES_PER_ELEMENT,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+
+        this.amplitudeBuffer = this.device.createBuffer({
+            size: this.maxBatchSize *
+                this.atomCount *
+                Float32Array.BYTES_PER_ELEMENT,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        });
+
+        this.outputBuffer = this.device.createBuffer({
+            size: maxPartialOutputBytes,
+            usage: GPUBufferUsage.STORAGE
+        });
+
+        this.finalOutputBuffer = this.device.createBuffer({
+            size: this.maxBatchSize * Float32Array.BYTES_PER_ELEMENT,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+        });
+
+        this.paramBuffer = this.device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+        });
+
+        this.readBuffer = this.device.createBuffer({
+            size: this.maxBatchSize * Float32Array.BYTES_PER_ELEMENT,
+            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+        });
+
+        // Create bind groups once, rather than once per q batch.
+
+        this.bindGroup = this.device.createBindGroup({
+            layout: this.pipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.positionBuffer } },
+                { binding: 1, resource: { buffer: this.amplitudeBuffer } },
+                { binding: 2, resource: { buffer: this.outputBuffer } },
+                { binding: 3, resource: { buffer: this.qBuffer } },
+                { binding: 4, resource: { buffer: this.paramBuffer } }
+            ]
+        });
+
+        this.reductionBindGroup = this.device.createBindGroup({
+            layout: this.reductionPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: this.outputBuffer } },
+                { binding: 1, resource: { buffer: this.finalOutputBuffer } },
+                { binding: 2, resource: { buffer: this.paramBuffer } }
+            ]
+        });
+
+        console.log(
+            `[GPU] Created reusable buffers: batch size ${this.maxBatchSize}`
+        );
+    }
     /**
      * Prepare GPU buffers for one batch of q values.
      */
+    
     private prepareQBuffers(
         qValues: Float32Array,
         amplitudes: Float32Array,
@@ -191,29 +282,20 @@ export class DebyeGPU {
     ) {
         this.qCount = qValues.length;
 
-        const iTileCount = Math.ceil(this.atomCount / 64);
+        const paramData = new ArrayBuffer(16);
+        const params = new Uint32Array(paramData);
 
-        // q values.
-        this.qBuffer = this.device.createBuffer({
-            size: qValues.byteLength,
-            usage:
-                GPUBufferUsage.STORAGE |
-                GPUBufferUsage.COPY_DST
-        });
+        params[0] = this.atomCount;
+        params[1] = this.qCount;
+        params[2] = qOffset;
+        params[3] = Math.ceil(this.atomCount / 64);
 
+        // Update existing buffers rather than recreating them.
         this.device.queue.writeBuffer(
             this.qBuffer,
             0,
             qValues
         );
-
-        // Amplitudes for this q batch only.
-        this.amplitudeBuffer = this.device.createBuffer({
-            size: amplitudes.byteLength,
-            usage:
-                GPUBufferUsage.STORAGE |
-                GPUBufferUsage.COPY_DST
-        });
 
         this.device.queue.writeBuffer(
             this.amplitudeBuffer,
@@ -221,100 +303,13 @@ export class DebyeGPU {
             amplitudes
         );
 
-        // One partial intensity for every q / iTile combination.
-        const partialOutputBytes =
-            qValues.length * iTileCount * Float32Array.BYTES_PER_ELEMENT;
-        if (
-            partialOutputBytes >
-            this.device.limits.maxStorageBufferBindingSize
-        ) {
-            throw new Error(
-                "Partial output buffer exceeds the GPU storage-buffer binding limit."
-            );
-        }
-        this.outputBuffer = this.device.createBuffer({
-            size: partialOutputBytes,
-            usage:
-                GPUBufferUsage.STORAGE |
-                GPUBufferUsage.COPY_SRC
-        });
-
-        // One final intensity per q value.
-        this.finalOutputBuffer = this.device.createBuffer({
-            size: qValues.length * Float32Array.BYTES_PER_ELEMENT,
-            usage:
-                GPUBufferUsage.STORAGE |
-                GPUBufferUsage.COPY_SRC
-        });
-
-        // Shader parameters.
-        const paramData = new ArrayBuffer(16);
-        const params = new Uint32Array(paramData);
-
-        params[0] = this.atomCount;
-        params[1] = this.qCount;
-        params[2] = qOffset;
-        params[3] = iTileCount;
-
-        this.paramBuffer = this.device.createBuffer({
-            size: 16,
-            usage:
-                GPUBufferUsage.UNIFORM |
-                GPUBufferUsage.COPY_DST
-        });
-
         this.device.queue.writeBuffer(
             this.paramBuffer,
             0,
             paramData
         );
-
-        // Main Debye shader bind group.
-        this.bindGroup = this.device.createBindGroup({
-            layout: this.pipeline.getBindGroupLayout(0),
-            entries: [
-                {
-                    binding: 0,
-                    resource: { buffer: this.positionBuffer }
-                },
-                {
-                    binding: 1,
-                    resource: { buffer: this.amplitudeBuffer }
-                },
-                {
-                    binding: 2,
-                    resource: { buffer: this.outputBuffer }
-                },
-                {
-                    binding: 3,
-                    resource: { buffer: this.qBuffer }
-                },
-                {
-                    binding: 4,
-                    resource: { buffer: this.paramBuffer }
-                }
-            ]
-        });
-
-        // Reduction shader bind group.
-        this.reductionBindGroup = this.device.createBindGroup({
-            layout: this.reductionPipeline.getBindGroupLayout(0),
-            entries: [
-                {
-                    binding: 0,
-                    resource: { buffer: this.outputBuffer }
-                },
-                {
-                    binding: 1,
-                    resource: { buffer: this.finalOutputBuffer }
-                },
-                {
-                    binding: 2,
-                    resource: { buffer: this.paramBuffer }
-                }
-            ]
-        });
     }
+
 
 
     /**
@@ -348,16 +343,19 @@ export class DebyeGPU {
         }
 
         // Temporary conservative batch limit while testing.
-        const maxBatchSize = Math.min(
-            this.getMaxQBatchSize(),
-            this.atomCount > 5000 ? 4 : 100
-        );
-
+        // const maxBatchSize = Math.min(
+        //     this.getMaxQBatchSize(),
+        //     this.atomCount > 5000 ? 4 : 100
+        // );
+        
         const iTileCount = Math.ceil(this.atomCount / 64);
 
-        const allIntensities: number[] = [];
+        const allIntensities = new Float32Array(qValues.length);
+
+        const maxBatchSize = this.maxBatchSize;
 
         const curveStart = performance.now();
+
 
         console.log(`[GPU] Using q batch size: ${maxBatchSize}`);
         console.log(`[GPU] Atom blocks per q: ${iTileCount}`);
@@ -391,14 +389,7 @@ export class DebyeGPU {
                 qOffset + start
             );
 
-            const readBuffer = this.device.createBuffer({
-                size: qBatch.byteLength,
-                usage:
-                    GPUBufferUsage.COPY_DST |
-                    GPUBufferUsage.MAP_READ
-            });
-
-            try {
+            // try {
                 const encoder = this.device.createCommandEncoder();
 
                 // ----------------------------------------------------
@@ -434,7 +425,7 @@ export class DebyeGPU {
                 encoder.copyBufferToBuffer(
                     this.finalOutputBuffer,
                     0,
-                    readBuffer,
+                    this.readBuffer,
                     0,
                     qBatch.byteLength
                 );
@@ -443,29 +434,39 @@ export class DebyeGPU {
                     encoder.finish()
                 ]);
 
-                await readBuffer.mapAsync(GPUMapMode.READ);
+                await this.readBuffer.mapAsync(
+                    GPUMapMode.READ,
+                    0,
+                    qBatch.byteLength
+                );
 
-                const mapped = readBuffer.getMappedRange();
+                const mapped = this.readBuffer.getMappedRange(
+                    0,
+                    qBatch.byteLength
+                );
 
                 const batchIntensities = new Float32Array(mapped);
 
-                for (let i = 0; i < batchIntensities.length; i++) {
-                    allIntensities.push(batchIntensities[i]);
-                }
+                allIntensities.set(batchIntensities, start);
 
-                readBuffer.unmap();
+                this.readBuffer.unmap();
+          //  } 
+            //finally {
+                // readBuffer.destroy();
 
-            } finally {
-                readBuffer.destroy();
-
-                this.qBuffer.destroy();
-                this.amplitudeBuffer.destroy();
-                this.outputBuffer.destroy();
-                this.finalOutputBuffer.destroy();
-                this.paramBuffer.destroy();
-            }
+                // this.qBuffer.destroy();
+                // this.amplitudeBuffer.destroy();
+                // this.outputBuffer.destroy();
+                // this.finalOutputBuffer.destroy();
+                // this.paramBuffer.destroy();
+          //  }
         }
-
+        // this.qBuffer.destroy();
+        // this.amplitudeBuffer.destroy();
+        // this.outputBuffer.destroy();
+        // this.finalOutputBuffer.destroy();
+        // this.paramBuffer.destroy();
+        // this.readBuffer.destroy();
         const curveEnd = performance.now();
 
         console.log(

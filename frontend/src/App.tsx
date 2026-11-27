@@ -7,6 +7,7 @@ import type { SAXSProfile } from "../../src/types/SAXSProfile";
 import {
     fitSAXSScale,
     fitSAXSScaleWithOffset,
+    fitSAXSScaleForGridSearch,
     type SAXSFitResult,
     type SAXSCurve
 } from "../../src/utils/SAXSScaling";
@@ -236,14 +237,18 @@ async function prepareBuffers(): Promise<boolean> {
         // Get direct views of the WASM position/amplitude data
         // -------------------------------------------------
 
-        const positions =
-            module.get_positions_view() as Float32Array;
+        const positions = module.get_positions_view() as Float32Array;
+        const amplitudes = module.get_amplitudes_view() as Float32Array;
 
-        const amplitudes =
-            module.get_amplitudes_view() as Float32Array;
+        // Use the multipole positions to determine the atom count.
+        // Debye positions are no longer prepared in production.
+        const multipolePositions =
+            module.get_multipole_gpu_positions_view() as Float32Array;
+
+        const atomCount = multipolePositions.length / 3;
 
         const expectedAmplitudeCount =
-            activeQValues.length * (positions.length / 3);
+            activeQValues.length * atomCount;
 
         if (amplitudes.length !== expectedAmplitudeCount) {
             throw new Error(
@@ -251,9 +256,9 @@ async function prepareBuffers(): Promise<boolean> {
                 `${expectedAmplitudeCount}, got ${amplitudes.length}.`
             );
         }
-
+        if (debugMode){
         gpu.uploadBuffers(positions, amplitudes);
-
+        }
         // -------------------------------------------------
         // GPU ATOMIC MULTIPOLES
         // -------------------------------------------------
@@ -262,14 +267,14 @@ async function prepareBuffers(): Promise<boolean> {
 
         const L = module.get_multipole_L();
 
-        const multipolePositions =
-            module.get_multipole_gpu_positions_view() as Float32Array;
+        // const multipolePositions =
+        //     module.get_multipole_gpu_positions_view() as Float32Array;
 
         const multipoleHarmonics =
             module.get_multipole_gpu_harmonics_view() as Float32Array;
 
         console.log("[MultipoleGPU] L:", L);
-        console.log("[MultipoleGPU] Atoms:", positions.length / 3);
+        console.log("[MultipoleGPU] Atoms:", multipolePositions.length / 3);
         console.log("[MultipoleGPU] q points:", activeQValues.length);
         console.log(
             "[MultipoleGPU] Position values:",
@@ -339,7 +344,7 @@ async function prepareBuffers(): Promise<boolean> {
             module.get_excluded_volume_gpu_atom_indices_view() as Uint32Array;
 
         // The harmonics are shared with the atomic multipole calculation.
-        const originalAtomCount = multipolePositions.length / 3;
+        // const originalAtomCount = multipolePositions.length / 3;
 
         console.log("[ExcludedVolumeGPU] L:", L);
         console.log("[ExcludedVolumeGPU] Atoms:", excludedRadialDistances.length);
@@ -349,18 +354,18 @@ async function prepareBuffers(): Promise<boolean> {
         console.log("[ExcludedVolumeGPU] Volume coefficients:", excludedVolumeCoefficients.length);
         console.log("[ExcludedVolumeGPU] Shared harmonic values:", multipoleHarmonics.length);
         console.log("[ExcludedVolumeGPU] Atom-index values:", excludedAtomIndices.length);
-        console.log("[ExcludedVolumeGPU] Original atom count:", originalAtomCount);
+        // console.log("[ExcludedVolumeGPU] Original atom count:", originalAtomCount);
         if (excludedAtomIndices.length !== excludedRadialDistances.length) {
             throw new Error(
                 "Excluded-volume atom-index count does not match radial-distance count."
             );
         }
 
-        if (originalAtomCount !== positions.length / 3) {
-            throw new Error(
-                "Atomic position and multipole position counts do not match."
-            );
-        }
+        // if (originalAtomCount !== positions.length / 3) {
+        //     throw new Error(
+        //         "Atomic position and multipole position counts do not match."
+        //     );
+        // }
         const excludedCoefficients =
         await excludedVolumeGpu.calculateCoefficients(
             new Float32Array(activeQValues),
@@ -369,7 +374,7 @@ async function prepareBuffers(): Promise<boolean> {
             excludedVolumeCoefficients,
             multipoleHarmonics,
             excludedAtomIndices,
-            originalAtomCount,
+            atomCount,
             L
         );
 
@@ -404,7 +409,7 @@ async function prepareBuffers(): Promise<boolean> {
         setIsPrepared(true);
 
         console.log("===== GPU BUFFERS READY =====");
-        console.log("Atoms:", positions.length / 3);
+        console.log("Atoms:", multipolePositions.length / 3);
         console.log("q values:", activeQValues.length);
         console.log("Amplitudes:", amplitudes.length);
 
@@ -559,52 +564,52 @@ async function calculateSAXSCurve() {
     };
 
     try {
-        // -------------------------------------------------
-        // 1. GPU DEBYE REFERENCE
-        // -------------------------------------------------
+        // // -------------------------------------------------
+        // // 1. GPU DEBYE REFERENCE
+        // // -------------------------------------------------
 
-        const qValues = new Float32Array(activeQValues);
+        // const qValues = new Float32Array(activeQValues);
 
-        console.log("Calculating curve on active q grid:");
-        console.log("q points:", qValues.length);
-        console.log(
-            "q range:",
-            qValues[0],
-            "to",
-            qValues[qValues.length - 1]
-        );
+        // console.log("Calculating curve on active q grid:");
+        // console.log("q points:", qValues.length);
+        // console.log(
+        //     "q range:",
+        //     qValues[0],
+        //     "to",
+        //     qValues[qValues.length - 1]
+        // );
 
-        const batchSize = 100;
-        const allQValues: number[] = [];
-        const allIntensities: number[] = [];
+        // const batchSize = 100;
+        // const allQValues: number[] = [];
+        // const allIntensities: number[] = [];
 
-        const numberOfBatches = Math.ceil(qValues.length / batchSize);
+        // const numberOfBatches = Math.ceil(qValues.length / batchSize);
 
-        console.log("GPU batch size:", batchSize);
-        console.log("Number of GPU batches:", numberOfBatches);
+        // console.log("GPU batch size:", batchSize);
+        // console.log("Number of GPU batches:", numberOfBatches);
 
-        for (let start = 0; start < qValues.length; start += batchSize) {
-            const end = Math.min(start + batchSize, qValues.length);
-            const batch = qValues.slice(start, end);
-            const batchNumber = Math.floor(start / batchSize) + 1;
+        // for (let start = 0; start < qValues.length; start += batchSize) {
+        //     const end = Math.min(start + batchSize, qValues.length);
+        //     const batch = qValues.slice(start, end);
+        //     const batchNumber = Math.floor(start / batchSize) + 1;
 
-            console.log(
-                `Calculating GPU batch ${batchNumber}/${numberOfBatches}: ` +
-                `q values ${start}–${end - 1}`
-            );
+        //     console.log(
+        //         `Calculating GPU batch ${batchNumber}/${numberOfBatches}: ` +
+        //         `q values ${start}–${end - 1}`
+        //     );
 
-            const batchCurve = await gpu.calculateCurve(batch, start);
+        //     const batchCurve = await gpu.calculateCurve(batch, start);
 
-            allQValues.push(...batchCurve.qValues);
-            allIntensities.push(...batchCurve.intensities);
+        //     allQValues.push(...batchCurve.qValues);
+        //     allIntensities.push(...batchCurve.intensities);
 
-            console.log(`GPU batch ${batchNumber}/${numberOfBatches} complete`);
-        }
+        //     console.log(`GPU batch ${batchNumber}/${numberOfBatches} complete`);
+        // }
 
-        const gpuCurve: SAXSCurve = {
-            qValues: allQValues,
-            intensities: allIntensities
-        };
+        // const gpuCurve: SAXSCurve = {
+        //     qValues: allQValues,
+        //     intensities: allIntensities
+        // };
 
         // -------------------------------------------------
         // 2. WASM MULTIPOLE INTENSITIES
@@ -655,8 +660,8 @@ async function calculateSAXSCurve() {
                 atomic.length,
                 combinedZero.length,
                 combinedSolvent.length,
-                hydrationCombined.length,
-                gpuCurve.intensities.length
+                hydrationCombined.length
+                //gpuCurve.intensities.length
             ];
 
             if (lengths.some(length => length !== expectedLength)) {
@@ -665,8 +670,8 @@ async function calculateSAXSCurve() {
                     `got atomic=${atomic.length}, ` +
                     `zero-density=${combinedZero.length}, ` +
                     `excluded-volume=${combinedSolvent.length}, ` +
-                    `hydration=${hydrationCombined.length}, ` +
-                    `GPU=${gpuCurve.intensities.length}.`
+                    `hydration=${hydrationCombined.length}.`
+                 //   `GPU=${gpuCurve.intensities.length}.`
                 );
             }
 
@@ -689,10 +694,10 @@ async function calculateSAXSCurve() {
             // 3. MULTIPOLE VALIDATION
             // -------------------------------------------------
 
-            validateMultipoleL(gpuCurve.intensities, activeQValues);
+            // validateMultipoleL(gpuCurve.intensities, activeQValues);
 
             console.log("===== COMPLETE GPU CURVE =====");
-            console.log("Calculated points:", gpuCurve.qValues.length);
+            // console.log("Calculated points:", gpuCurve.qValues.length);
             console.log("Expected points:", expectedLength);
             console.log("==============================");
 
@@ -741,7 +746,7 @@ async function calculateSAXSCurve() {
             // 6. EXPERIMENTAL MODEL-FIT COMPARISONS
             // -------------------------------------------------
 
-            const gpuFit = fitCurve(gpuCurve);
+            // const gpuFit = fitCurve(gpuCurve);
             const atomicFit = fitCurve(atomicCurve);
             const excludedVolumeFit = fitCurve(excludedVolumeCurve);
             const hydrationFit = fitCurve(hydrationCurve);
@@ -749,9 +754,9 @@ async function calculateSAXSCurve() {
             console.log("========== SAXS MODEL FIT COMPARISON ==========");
             console.log("Background offset fitting:", fitBackgroundOffset);
 
-            console.log("GPU Debye reference:");
-            console.log("  Scale:", gpuFit.scale);
-            console.log("  Reduced chi-squared:", gpuFit.reducedChiSquared);
+            // console.log("GPU Debye reference:");
+            // console.log("  Scale:", gpuFit.scale);
+            // console.log("  Reduced chi-squared:", gpuFit.reducedChiSquared);
 
             console.log(`Atomic multipoles, L=${MULTIPOLE_L}:`);
             console.log("  Scale:", atomicFit.scale);
@@ -783,8 +788,8 @@ async function calculateSAXSCurve() {
                     q: activeQValues[i],
                     atomic: atomic[i],
                     excludedVolume: combinedSolvent[i],
-                    hydration: hydrationCombined[i],
-                    gpuDebye: gpuCurve.intensities[i]
+                    hydration: hydrationCombined[i]
+                    // gpuDebye: gpuCurve.intensities[i]
                 });
             }
 
@@ -794,6 +799,37 @@ async function calculateSAXSCurve() {
             // 7. GRID SEARCH: RADIUS ADJUSTMENT + SHELL CONTRAST
             // -------------------------------------------------
             const gridSearchStart = performance.now();
+            // Precompute the experimental weighted sum of squares.
+            // This is constant for all grid-search candidates.
+            let experimentalWeightedSumSquares = 0.0;
+
+            for (let i = 0; i < saxsProfile.intensity.length; i++) {
+                const Iexp = saxsProfile.intensity[i];
+                const sigma = saxsProfile.sigma[i];
+
+                if (
+                    !Number.isFinite(Iexp) ||
+                    !Number.isFinite(sigma) ||
+                    sigma <= 0
+                ) {
+                    continue;
+                }
+
+                experimentalWeightedSumSquares +=
+                    Iexp * Iexp / (sigma * sigma);
+            }
+
+            const validExperimentalPoints = saxsProfile.intensity.reduce(
+                (count, Iexp, i) => {
+                    const sigma = saxsProfile.sigma[i];
+
+                    return count +
+                        (Number.isFinite(Iexp) &&
+                        Number.isFinite(sigma) &&
+                        sigma > 0 ? 1 : 0);
+                },
+                0
+            );
             const GRID_SIZE = 100;
 
             const radiusAdjustmentValues = Array.from(
@@ -809,10 +845,8 @@ async function calculateSAXSCurve() {
             let bestReducedChiSquared = Infinity;
             let evaluatedPairs = 0;
             let wasmCalculationMs = 0;
-            let vectorCopyMs = 0;
-            let curveCreationMs = 0;
+            let winnerCopyMs = 0;
             let fittingMs = 0;
-            let vectorCleanupMs = 0;
 
             let bestHydrationCurve: SAXSCurve | null = null;
             let bestHydrationFit: SAXSFitResult | null = null;
@@ -830,86 +864,95 @@ async function calculateSAXSCurve() {
             for (const radiusAdjustmentFraction of radiusAdjustmentValues) {
                 for (const shellContrast of shellContrastValues) {
 
-                    // 1. Calculate candidate intensities in WASM.
+                    // 1. Calculate candidate intensities in WASM and obtain
+                    //    a direct view of the reusable C++ buffer.
                     const wasmStart = performance.now();
 
-                    const candidateVector =
-                        module.get_hydration_combined_multipole_intensities(
+                    const intensities =
+                        module.get_hydration_combined_multipole_intensities_view(
                             SOLVENT_DENSITY,
                             shellContrast,
                             radiusAdjustmentFraction
-                        );
+                        ) as Float32Array;
 
                     wasmCalculationMs += performance.now() - wasmStart;
 
-                    try {
-                        // 2. Copy the WASM vector into a JavaScript array.
-                        const copyStart = performance.now();
-
-                        const intensities = Array.from(
-                            { length: candidateVector.size() },
-                            (_, i) => candidateVector.get(i)
+                    if (intensities.length !== expectedLength) {
+                        throw new Error(
+                            `Grid candidate returned ${intensities.length} ` +
+                            `intensities; expected ${expectedLength}.`
                         );
+                    }
 
-                        vectorCopyMs += performance.now() - copyStart;
+                    // 2. Fit the candidate.
+                    const fittingStart = performance.now();
 
-                        if (intensities.length !== expectedLength) {
-                            throw new Error(
-                                `Grid candidate returned ${intensities.length} ` +
-                                `intensities; expected ${expectedLength}.`
-                            );
-                        }
+                    let candidateReducedChiSquared: number;
 
-                        // 3. Construct the candidate curve.
-                        const curveStart = performance.now();
-
+                    if (fitBackgroundOffset) {
                         const candidateCurve: SAXSCurve = {
-                            qValues: [...activeQValues],
+                            qValues: activeQValues,
                             intensities
                         };
 
-                        curveCreationMs += performance.now() - curveStart;
-
-                        // 4. Fit the candidate to the experimental data.
-                        const fittingStart = performance.now();
-
                         const candidateFit = fitCurve(candidateCurve);
 
-                        fittingMs += performance.now() - fittingStart;
+                        candidateReducedChiSquared =
+                            candidateFit.reducedChiSquared;
+                    } else {
+                        const candidateFit = fitSAXSScaleForGridSearch(
+                            saxsProfile,
+                            intensities,
+                            experimentalWeightedSumSquares
+                        );
 
-                        evaluatedPairs++;
+                        candidateReducedChiSquared =
+                            candidateFit.chiSquared /
+                            (validExperimentalPoints - 1);
+                    }
 
-                        if (
-                            Number.isFinite(candidateFit.reducedChiSquared) &&
-                            candidateFit.reducedChiSquared < bestReducedChiSquared
-                        ) {
-                            bestReducedChiSquared =
-                                candidateFit.reducedChiSquared;
+                    fittingMs += performance.now() - fittingStart;
 
-                            bestRadiusAdjustmentFraction =
-                                radiusAdjustmentFraction;
+                    evaluatedPairs++;
 
-                            bestShellContrast = shellContrast;
+                    // 3. Retain a copy only if this is the best candidate so far.
+                    if (
+                        Number.isFinite(candidateReducedChiSquared) &&
+                        candidateReducedChiSquared < bestReducedChiSquared
+                    ) {
+                        bestReducedChiSquared = candidateReducedChiSquared;
 
-                            bestHydrationCurve = candidateCurve;
-                            bestHydrationFit = candidateFit;
-                        }
-                    } finally {
-                        // 5. Release the WASM vector.
-                        const cleanupStart = performance.now();
+                        bestRadiusAdjustmentFraction =
+                            radiusAdjustmentFraction;
 
-                        candidateVector.delete();
+                        bestShellContrast = shellContrast;
 
-                        vectorCleanupMs += performance.now() - cleanupStart;
+                        const winnerCopyStart = performance.now();
+
+                        bestHydrationCurve = {
+                            qValues: activeQValues,
+                            intensities: Array.from(intensities)
+                        };
+
+                        winnerCopyMs += performance.now() - winnerCopyStart;
+                    }
+                }
             }
-    }
+
+if (!bestHydrationCurve) {
+    throw new Error(
+        "Grid search failed to produce a valid candidate curve."
+    );
 }
 
-            if (!bestHydrationCurve || !bestHydrationFit) {
-                throw new Error(
-                    "Grid search failed to produce a valid candidate fit."
-                );
-            }
+// Perform the full fitting calculation only once, for the winning curve.
+bestHydrationFit = fitCurve(bestHydrationCurve);
+
+if (!bestHydrationFit) {
+    throw new Error(
+        "Failed to fit the best grid-search candidate."
+    );
+}
 
             // -------------------------------------------------
             // 8. STORE BEST-FIT RESULTS
@@ -925,17 +968,17 @@ async function calculateSAXSCurve() {
             const gridSearchElapsedMs = performance.now() - gridSearchStart;
             console.log("========== GRID SEARCH TIMING BREAKDOWN ==========");
             console.log(`[Timing] WASM intensity calculation: ${wasmCalculationMs.toFixed(2)} ms`);
-            console.log(`[Timing] WASM-to-JS vector copy:      ${vectorCopyMs.toFixed(2)} ms`);
-            console.log(`[Timing] Candidate curve creation:   ${curveCreationMs.toFixed(2)} ms`);
-            console.log(`[Timing] Curve fitting:               ${fittingMs.toFixed(2)} ms`);
-            console.log(`[Timing] WASM vector cleanup:         ${vectorCleanupMs.toFixed(2)} ms`);
+            console.log(`[Timing] Candidate fitting:           ${fittingMs.toFixed(2)} ms`);
+            console.log(`[Timing] Best candidate copies:       ${winnerCopyMs.toFixed(2)} ms`);
 
             console.log(
-                `[Timing] Accounted stage total:       ${(wasmCalculationMs + vectorCopyMs + curveCreationMs + fittingMs + vectorCleanupMs).toFixed(2)} ms`
+                `[Timing] Accounted stage total:       ${(wasmCalculationMs + fittingMs + winnerCopyMs).toFixed(2)} ms`
             );
+
             console.log(
-                `[Timing] Unaccounted time:             ${(gridSearchElapsedMs - wasmCalculationMs - vectorCopyMs - curveCreationMs - fittingMs - vectorCleanupMs).toFixed(2)} ms`
+                `[Timing] Unaccounted time:             ${(gridSearchElapsedMs - wasmCalculationMs - fittingMs - winnerCopyMs).toFixed(2)} ms`
             );
+
             console.log("===================================================");
             console.log(
                 `[Timing] Two-parameter grid search: ${gridSearchElapsedMs.toFixed(2)} ms`

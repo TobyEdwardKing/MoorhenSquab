@@ -10,6 +10,8 @@
 #include <limits>
 #include <map>
 #include <tuple>
+#include <chrono>
+#include <iomanip>
 
 // std::vector<HydrationPoint>
 
@@ -91,7 +93,118 @@ namespace
         return normalisation * P *
             std::complex<double>(std::cos(angle), std::sin(angle));
     }
+   int lm_index(int l, int m)
+    {
+        return l * l + l + m;
+    }
+    void compute_conjugate_spherical_harmonics(
+        int L,
+        double x,
+        double phi,
+        const std::vector<double>& normalisations,
+        std::complex<double>* output
+    )
+    {
+        x = std::max(-1.0, std::min(1.0, x));
 
+        const double sinTheta =
+            std::sqrt(std::max(0.0, (1.0 - x) * (1.0 + x)));
+
+        const std::complex<double> phaseStep(
+            std::cos(phi),
+            -std::sin(phi)
+        );
+
+        std::complex<double> phase(1.0, 0.0);
+
+        double Pmm = 1.0;
+
+        for (int m = 0; m <= L; ++m)
+        {
+            if (m > 0)
+            {
+                Pmm *= -(2.0 * m - 1.0) * sinTheta;
+                phase *= phaseStep;
+            }
+
+            // l = m
+            {
+                const int index = lm_index(m, m);
+                const double value =
+                    normalisations[index] * Pmm;
+
+                output[index] = value * phase;
+            }
+
+            if (m > 0)
+            {
+                const int index = lm_index(m, -m);
+
+                const double sign = (m & 1) ? -1.0 : 1.0;
+
+                output[index] =
+                    sign * normalisations[lm_index(m, m)] *
+                    Pmm * std::conj(phase);
+            }
+
+            if (m == L)
+                continue;
+
+            // l = m + 1
+            double P_lm =
+                x * (2.0 * m + 1.0) * Pmm;
+
+            {
+                const int l = m + 1;
+                const int index = lm_index(l, m);
+                const double value =
+                    normalisations[index] * P_lm;
+
+                output[index] = value * phase;
+
+                if (m > 0)
+                {
+                    const int negativeIndex = lm_index(l, -m);
+                    const double sign = (m & 1) ? -1.0 : 1.0;
+
+                    output[negativeIndex] =
+                        sign * value * std::conj(phase);
+                }
+            }
+
+            // l >= m + 2
+            double P_lm_prev2 = Pmm;
+            double P_lm_prev1 = P_lm;
+
+            for (int l = m + 2; l <= L; ++l)
+            {
+                P_lm =
+                    (
+                        (2.0 * l - 1.0) * x * P_lm_prev1
+                        - (l + m - 1.0) * P_lm_prev2
+                    ) / (l - m);
+
+                P_lm_prev2 = P_lm_prev1;
+                P_lm_prev1 = P_lm;
+
+                const int index = lm_index(l, m);
+                const double value =
+                    normalisations[index] * P_lm;
+
+                output[index] = value * phase;
+
+                if (m > 0)
+                {
+                    const int negativeIndex = lm_index(l, -m);
+                    const double sign = (m & 1) ? -1.0 : 1.0;
+
+                    output[negativeIndex] =
+                        sign * value * std::conj(phase);
+                }
+            }
+        }
+    }
+    
     double spherical_bessel_j(int l, double x)
     {
         if (l < 0)
@@ -212,10 +325,7 @@ namespace
             value *= normalisation;
     }
 
-    int lm_index(int l, int m)
-    {
-        return l * l + l + m;
-    }
+ 
 
     // Natural cubic-spline second derivatives for equally or unequally
     // spaced x values. x must be strictly increasing.
@@ -535,6 +645,8 @@ double HydrationShell::radius_of_gyration(
 
 
 
+
+
 void HydrationShell::compute_multipoles(
     const std::vector<HydrationPoint>& shellPoints,
     const FormFactorTable& table,
@@ -543,22 +655,47 @@ void HydrationShell::compute_multipoles(
     int L,
     bool useInterpolation)
 {
+    using Clock = std::chrono::steady_clock;
+
+    const auto totalStart = Clock::now();
+
+    double allocationMs = 0.0;
+    double angularMs = 0.0;
+    double besselMs = 0.0;
+    double accumulationMs = 0.0;
+    // double validationMs = 0.0;
+    double interpolationMs = 0.0;
+
     if (L < 0)
-        throw std::invalid_argument("Hydration multipole L must be non-negative.");
+        throw std::invalid_argument(
+            "Hydration multipole L must be non-negative.");
+
     if (centre.size() != 3)
-        throw std::invalid_argument("Hydration multipole centre must contain x, y, z.");
+        throw std::invalid_argument(
+            "Hydration multipole centre must contain x, y, z.");
+
     if (qGrid.empty())
-        throw std::invalid_argument("Hydration q grid must not be empty.");
+        throw std::invalid_argument(
+            "Hydration q grid must not be empty.");
+
     if (std::any_of(qGrid.begin(), qGrid.end(), [](double q) {
             return !std::isfinite(q) || q < 0.0;
         }))
-        throw std::invalid_argument("Hydration q values must be finite and non-negative.");
+        throw std::invalid_argument(
+            "Hydration q values must be finite and non-negative.");
+
     if (!std::is_sorted(qGrid.begin(), qGrid.end()) ||
-        std::adjacent_find(qGrid.begin(), qGrid.end(), std::greater_equal<double>()) != qGrid.end())
-        throw std::invalid_argument("Hydration q values must be strictly increasing.");
+        std::adjacent_find(
+            qGrid.begin(), qGrid.end(),
+            std::greater_equal<double>()) != qGrid.end())
+        throw std::invalid_argument(
+            "Hydration q values must be strictly increasing.");
 
     L_ = L;
-    const std::size_t coefficientCount = static_cast<std::size_t>((L + 1) * (L + 1));
+
+    const std::size_t coefficientCount =
+        static_cast<std::size_t>((L + 1) * (L + 1));
+
     const std::size_t nPoints = shellPoints.size();
 
     const double qMin = qGrid.front();
@@ -574,168 +711,490 @@ void HydrationShell::compute_multipoles(
 
     std::vector<double> sampleQ(sampleCount, qMin);
 
-    if (useInterpolation && hasQRange) {
-        for (std::size_t i = 0; i < sampleCount; ++i) {
+    if (useInterpolation && hasQRange)
+    {
+        for (std::size_t i = 0; i < sampleCount; ++i)
+        {
             const double t =
                 static_cast<double>(i) /
                 static_cast<double>(sampleCount - 1);
 
             sampleQ[i] = qMin + t * (qMax - qMin);
         }
-    } else if (!useInterpolation) {
+    }
+    else if (!useInterpolation)
+    {
         sampleQ = qGrid;
     }
 
-    const double cx = centre[0], cy = centre[1], cz = centre[2];
-    std::vector<double> radii(nPoints), volumes(nPoints);
-    std::vector<std::complex<double>> conjugateY(nPoints * coefficientCount);
+    const double cx = centre[0];
+    const double cy = centre[1];
+    const double cz = centre[2];
 
-    for (std::size_t p = 0; p < nPoints; ++p) {
-        const auto& point = shellPoints[p];
-        const double x = point.x - cx, y = point.y - cy, z = point.z - cz;
-        const double r = std::sqrt(x * x + y * y + z * z);
-        radii[p] = r;
-        volumes[p] = point.volume;
+    // ============================================================
+    // Allocation and harmonic normalisation
+    // ============================================================
 
-        double theta = 0.0, phi = 0.0;
-        if (r > 1.0e-12) {
-            theta = std::acos(std::max(-1.0, std::min(1.0, z / r)));
-            phi = std::atan2(y, x);
-        }
-        const std::size_t base = p * coefficientCount;
-        for (int l = 0; l <= L; ++l) {
-            for (int m = -l; m <= l; ++m) {
-                const std::size_t index = static_cast<std::size_t>(lm_index(l, m));
-                conjugateY[base + index] =
-                    std::conj(spherical_harmonic(l, m, theta, phi));
-            }
+    auto allocationStart = Clock::now();
+
+    std::vector<double> harmonicNormalisations(coefficientCount, 0.0);
+
+    for (int l = 0; l <= L; ++l)
+    {
+        for (int m = 0; m <= l; ++m)
+        {
+            harmonicNormalisations[lm_index(l, m)] =
+                std::sqrt(
+                    ((2.0 * l + 1.0) / (4.0 * PI)) *
+                    std::tgamma(l - m + 1.0) /
+                    std::tgamma(l + m + 1.0)
+                );
         }
     }
 
-    std::vector<std::complex<double>> phases(static_cast<std::size_t>(L + 1));
-    const std::complex<double> imaginaryUnit(0.0, 1.0);
-    for (int l = 0; l <= L; ++l)
-        phases[static_cast<std::size_t>(l)] = std::pow(imaginaryUnit, l);
+    std::vector<double> radii(nPoints);
+    std::vector<double> volumes(nPoints);
+
+    std::vector<std::complex<double>> conjugateY(
+        nPoints * coefficientCount);
 
     std::vector<std::vector<std::complex<double>>> sampledCoefficients(
         sampleCount,
-        std::vector<std::complex<double>>(coefficientCount, {0.0, 0.0}));
+        std::vector<std::complex<double>>(
+            coefficientCount, {0.0, 0.0}));
 
-    std::vector<double> besselValues(static_cast<std::size_t>(L + 1));
-    for (std::size_t iq = 0; iq < sampleCount; ++iq) {
+    // // Temporary reference array: original full-m implementation.
+    // std::vector<std::vector<std::complex<double>>> referenceCoefficients(
+    //     sampleCount,
+    //     std::vector<std::complex<double>>(
+    //         coefficientCount, {0.0, 0.0}));
+
+    std::vector<double> besselValues(
+        static_cast<std::size_t>(L + 1));
+
+    allocationMs += std::chrono::duration<double, std::milli>(
+        Clock::now() - allocationStart).count();
+
+    // ============================================================
+    // Angular terms: calculate conjugated spherical harmonics once
+    // per shell point using the precomputed recurrence helper.
+    // ============================================================
+
+    auto angularStart = Clock::now();
+
+    for (std::size_t p = 0; p < nPoints; ++p)
+    {
+        const auto& point = shellPoints[p];
+
+        const double x = point.x - cx;
+        const double y = point.y - cy;
+        const double z = point.z - cz;
+
+        const double r = std::sqrt(x * x + y * y + z * z);
+
+        radii[p] = r;
+        volumes[p] = point.volume;
+
+        double cosTheta = 1.0;
+        double phi = 0.0;
+
+        if (r > 1.0e-12)
+        {
+            cosTheta = std::max(
+                -1.0, std::min(1.0, z / r));
+
+            phi = std::atan2(y, x);
+        }
+
+        const std::size_t base = p * coefficientCount;
+
+        compute_conjugate_spherical_harmonics(
+            L,
+            cosTheta,
+            phi,
+            harmonicNormalisations,
+            conjugateY.data() + base
+        );
+    }
+
+    angularMs += std::chrono::duration<double, std::milli>(
+        Clock::now() - angularStart).count();
+
+    // ============================================================
+    // Calculate i^l phase factors
+    // ============================================================
+
+    std::vector<std::complex<double>> phases(
+        static_cast<std::size_t>(L + 1));
+
+    const std::complex<double> imaginaryUnit(0.0, 1.0);
+
+    for (int l = 0; l <= L; ++l)
+    {
+        phases[static_cast<std::size_t>(l)] =
+            std::pow(imaginaryUnit, l);
+    }
+
+    // ============================================================
+    // Bessel calculation + coefficient accumulation
+    // ============================================================
+
+    for (std::size_t iq = 0; iq < sampleCount; ++iq)
+    {
         const double q = sampleQ[iq];
-        auto& coefficients = sampledCoefficients[iq];
 
-        for (std::size_t p = 0; p < nPoints; ++p) {
-            spherical_bessel_all(L, q * radii[p], besselValues);
+        auto& coefficients = sampledCoefficients[iq];
+        // auto& reference = referenceCoefficients[iq];
+
+        for (std::size_t p = 0; p < nPoints; ++p)
+        {
+            auto besselStart = Clock::now();
+
+            spherical_bessel_all(
+                L_, q * radii[p], besselValues);
+
+            besselMs += std::chrono::duration<double, std::milli>(
+                Clock::now() - besselStart).count();
+
             const std::size_t base = p * coefficientCount;
 
-            for (int l = 0; l <= L; ++l) {
-                const std::complex<double> radial =
-                    4.0 * PI * phases[static_cast<std::size_t>(l)] *
-                    volumes[p] * besselValues[static_cast<std::size_t>(l)];
+            // ----------------------------------------------------
+            // Optimised implementation: accumulate positive m only.
+            // ----------------------------------------------------
 
-                for (int m = -l; m <= l; ++m) {
-                    const std::size_t index = static_cast<std::size_t>(lm_index(l, m));
-                    coefficients[index] += radial * conjugateY[base + index];
+            auto accumulationStart = Clock::now();
+
+            for (int l = 0; l <= L; ++l)
+            {
+                const std::complex<double> radial =
+                    4.0 * PI *
+                    phases[static_cast<std::size_t>(l)] *
+                    volumes[p] *
+                    besselValues[static_cast<std::size_t>(l)];
+
+                for (int m = 0; m <= l; ++m)
+                {
+                    const std::size_t index =
+                        static_cast<std::size_t>(lm_index(l, m));
+
+                    coefficients[index] +=
+                        radial * conjugateY[base + index];
                 }
+            }
+
+            accumulationMs +=
+                std::chrono::duration<double, std::milli>(
+                    Clock::now() - accumulationStart).count();
+
+            // ----------------------------------------------------
+            // Reference implementation: original full-m accumulation.
+            // ----------------------------------------------------
+
+        //     auto validationStart = Clock::now();
+
+        //     for (int l = 0; l <= L; ++l)
+        //     {
+        //         const std::complex<double> radial =
+        //             4.0 * PI *
+        //             phases[static_cast<std::size_t>(l)] *
+        //             volumes[p] *
+        //             besselValues[static_cast<std::size_t>(l)];
+
+        //         for (int m = -l; m <= l; ++m)
+        //         {
+        //             const std::size_t index =
+        //                 static_cast<std::size_t>(lm_index(l, m));
+
+        //             reference[index] +=
+        //                 radial * conjugateY[base + index];
+        //         }
+        //     }
+
+        //     validationMs +=
+        //         std::chrono::duration<double, std::milli>(
+        //             Clock::now() - validationStart).count();
+        // }
+    }
+
+    // ============================================================
+    // Reconstruct negative-m coefficients using spherical harmonic
+    // conjugate symmetry.
+    // ============================================================
+
+    for (std::size_t iq = 0; iq < sampleCount; ++iq)
+    {
+        auto& coefficients = sampledCoefficients[iq];
+
+        for (int l = 1; l <= L; ++l)
+        {
+            for (int m = 1; m <= l; ++m)
+            {
+                const std::size_t positiveIndex =
+                    static_cast<std::size_t>(lm_index(l, m));
+
+                const std::size_t negativeIndex =
+                    static_cast<std::size_t>(lm_index(l, -m));
+
+                const double sign = ((l + m) & 1) ? -1.0 : 1.0;
+
+                coefficients[negativeIndex] =
+                    sign * std::conj(coefficients[positiveIndex]);
             }
         }
     }
+
+    // ============================================================
+    // Validate reconstructed coefficients against full-m reference.
+    // ============================================================
+
+    // double maxAbsoluteError = 0.0;
+    // double maxRelativeError = 0.0;
+    // double sumSquaredError = 0.0;
+    // double maxReferenceMagnitude = 0.0;
+
+    // std::size_t comparisonCount = 0;
+    // std::size_t relativeComparisonCount = 0;
+
+    // for (std::size_t iq = 0; iq < sampleCount; ++iq)
+    // {
+    //     const auto& calculated = sampledCoefficients[iq];
+    //     // const auto& reference = referenceCoefficients[iq];
+
+    //     for (std::size_t i = 0; i < coefficientCount; ++i)
+    //     {
+    //         const double absoluteError =
+    //             std::abs(calculated[i] - reference[i]);
+
+    //         const double referenceMagnitude =
+    //             std::abs(reference[i]);
+
+    //         maxAbsoluteError =
+    //             std::max(maxAbsoluteError, absoluteError);
+
+    //         maxReferenceMagnitude =
+    //             std::max(maxReferenceMagnitude, referenceMagnitude);
+
+    //         sumSquaredError += absoluteError * absoluteError;
+    //         ++comparisonCount;
+    //     }
+    // }
+
+    // const double relativeThreshold =
+    //     maxReferenceMagnitude * 1.0e-8;
+
+    // for (std::size_t iq = 0; iq < sampleCount; ++iq)
+    // {
+    //     const auto& calculated = sampledCoefficients[iq];
+    //     // const auto& reference = referenceCoefficients[iq];
+
+    //     for (std::size_t i = 0; i < coefficientCount; ++i)
+    //     {
+    //         const double referenceMagnitude =
+    //             std::abs(reference[i]);
+
+    //         if (referenceMagnitude > relativeThreshold)
+    //         {
+    //             const double relativeError =
+    //                 std::abs(calculated[i] - reference[i]) /
+    //                 referenceMagnitude;
+
+    //             maxRelativeError =
+    //                 std::max(maxRelativeError, relativeError);
+
+    //             ++relativeComparisonCount;
+    //         }
+    //     }
+    }
+
+    // const double rmsError =
+    //     std::sqrt(sumSquaredError /
+    //               static_cast<double>(comparisonCount));
+
+    // std::cout << "\n========== HYDRATION COEFFICIENT VALIDATION ==========\n"
+    //           << "Coefficients compared: " << comparisonCount << '\n'
+    //           << "Max absolute error:    " << maxAbsoluteError << '\n'
+    //           << "Max relative error:    " << maxRelativeError << '\n'
+    //           << "RMS absolute error:    " << rmsError << '\n'
+    //           << "Relative comparisons:  " << relativeComparisonCount << '\n'
+    //           << "======================================================\n";
+
+    // ============================================================
+    // Interpolation
+    // ============================================================
+
+    auto interpolationStart = Clock::now();
 
     multipoles_.assign(
         qGrid.size(),
         std::vector<std::complex<double>>(
             coefficientCount, {0.0, 0.0}));
 
-    if (!useInterpolation) {
-        // Every requested q-value was calculated directly.
+    if (!useInterpolation)
+    {
         multipoles_ = std::move(sampledCoefficients);
-    } else if (!hasQRange) {
-        // Single-q normalisation diagnostic.
+    }
+    else if (!hasQRange)
+    {
         multipoles_[0] = sampledCoefficients[0];
-    } else {
-    // Natural cubic spline interpolation is applied independently to the
-    // real and imaginary parts of each complex coefficient.
-    const std::size_t n = sampleCount;
-    std::vector<double> secondDerivative(n, 0.0);
-    std::vector<double> u(n, 0.0);
+    }
+    else
+    {
+        const std::size_t n = sampleCount;
 
-    for (std::size_t coefficient = 0; coefficient < coefficientCount; ++coefficient) {
-        // Build the natural-spline second derivatives for the real component.
-        secondDerivative.assign(n, 0.0);
-        u.assign(n, 0.0);
-        for (std::size_t i = 1; i + 1 < n; ++i) {
-            const double sig = (sampleQ[i] - sampleQ[i - 1]) /
-                               (sampleQ[i + 1] - sampleQ[i - 1]);
-            const double p = sig * secondDerivative[i - 1] + 2.0;
-            const double yPrev = sampledCoefficients[i - 1][coefficient].real();
-            const double yHere = sampledCoefficients[i][coefficient].real();
-            const double yNext = sampledCoefficients[i + 1][coefficient].real();
-            const double slopeDelta =
-                (yNext - yHere) / (sampleQ[i + 1] - sampleQ[i]) -
-                (yHere - yPrev) / (sampleQ[i] - sampleQ[i - 1]);
-            secondDerivative[i] = (sig - 1.0) / p;
-            u[i] = (6.0 * slopeDelta / (sampleQ[i + 1] - sampleQ[i - 1]) -
-                    sig * u[i - 1]) / p;
-        }
-        for (std::size_t k = n - 1; k-- > 0;)
-            secondDerivative[k] = secondDerivative[k] * secondDerivative[k + 1] + u[k];
+        std::vector<double> secondDerivative(n, 0.0);
+        std::vector<double> u(n, 0.0);
 
-        std::vector<double> realSecond = secondDerivative;
+        for (std::size_t coefficient = 0;
+             coefficient < coefficientCount;
+             ++coefficient)
+        {
+            // Real component spline.
 
-        // Build the natural-spline second derivatives for the imaginary component.
-        secondDerivative.assign(n, 0.0);
-        u.assign(n, 0.0);
-        for (std::size_t i = 1; i + 1 < n; ++i) {
-            const double sig = (sampleQ[i] - sampleQ[i - 1]) /
-                               (sampleQ[i + 1] - sampleQ[i - 1]);
-            const double p = sig * secondDerivative[i - 1] + 2.0;
-            const double yPrev = sampledCoefficients[i - 1][coefficient].imag();
-            const double yHere = sampledCoefficients[i][coefficient].imag();
-            const double yNext = sampledCoefficients[i + 1][coefficient].imag();
-            const double slopeDelta =
-                (yNext - yHere) / (sampleQ[i + 1] - sampleQ[i]) -
-                (yHere - yPrev) / (sampleQ[i] - sampleQ[i - 1]);
-            secondDerivative[i] = (sig - 1.0) / p;
-            u[i] = (6.0 * slopeDelta / (sampleQ[i + 1] - sampleQ[i - 1]) -
-                    sig * u[i - 1]) / p;
-        }
-        for (std::size_t k = n - 1; k-- > 0;)
-            secondDerivative[k] = secondDerivative[k] * secondDerivative[k + 1] + u[k];
-        std::vector<double> imagSecond = secondDerivative;
+            secondDerivative.assign(n, 0.0);
+            u.assign(n, 0.0);
 
-        for (std::size_t iq = 0; iq < qGrid.size(); ++iq) {
-            const double q = qGrid[iq];
-            auto upper = std::upper_bound(sampleQ.begin(), sampleQ.end(), q);
-            std::size_t hi = upper == sampleQ.end() ? n - 1 :
-                             static_cast<std::size_t>(upper - sampleQ.begin());
-            if (hi == 0) hi = 1;
-            const std::size_t lo = hi - 1;
-            const double h = sampleQ[hi] - sampleQ[lo];
-            const double a = (sampleQ[hi] - q) / h;
-            const double b = (q - sampleQ[lo]) / h;
+            for (std::size_t i = 1; i + 1 < n; ++i)
+            {
+                const double sig =
+                    (sampleQ[i] - sampleQ[i - 1]) /
+                    (sampleQ[i + 1] - sampleQ[i - 1]);
 
-            const double realValue =
-                a * sampledCoefficients[lo][coefficient].real() +
-                b * sampledCoefficients[hi][coefficient].real() +
-                ((a * a * a - a) * realSecond[lo] +
-                 (b * b * b - b) * realSecond[hi]) * h * h / 6.0;
-            const double imagValue =
-                a * sampledCoefficients[lo][coefficient].imag() +
-                b * sampledCoefficients[hi][coefficient].imag() +
-                ((a * a * a - a) * imagSecond[lo] +
-                 (b * b * b - b) * imagSecond[hi]) * h * h / 6.0;
+                const double p =
+                    sig * secondDerivative[i - 1] + 2.0;
 
-            multipoles_[iq][coefficient] = {realValue, imagValue};
+                const double yPrev =
+                    sampledCoefficients[i - 1][coefficient].real();
+
+                const double yHere =
+                    sampledCoefficients[i][coefficient].real();
+
+                const double yNext =
+                    sampledCoefficients[i + 1][coefficient].real();
+
+                const double slopeDelta =
+                    (yNext - yHere) /
+                        (sampleQ[i + 1] - sampleQ[i]) -
+                    (yHere - yPrev) /
+                        (sampleQ[i] - sampleQ[i - 1]);
+
+                secondDerivative[i] = (sig - 1.0) / p;
+
+                u[i] =
+                    (6.0 * slopeDelta /
+                        (sampleQ[i + 1] - sampleQ[i - 1]) -
+                     sig * u[i - 1]) / p;
+            }
+
+            for (std::size_t k = n - 1; k-- > 0;)
+            {
+                secondDerivative[k] =
+                    secondDerivative[k] *
+                    secondDerivative[k + 1] + u[k];
+            }
+
+            std::vector<double> realSecond = secondDerivative;
+
+            // Imaginary component spline.
+
+            secondDerivative.assign(n, 0.0);
+            u.assign(n, 0.0);
+
+            for (std::size_t i = 1; i + 1 < n; ++i)
+            {
+                const double sig =
+                    (sampleQ[i] - sampleQ[i - 1]) /
+                    (sampleQ[i + 1] - sampleQ[i - 1]);
+
+                const double p =
+                    sig * secondDerivative[i - 1] + 2.0;
+
+                const double yPrev =
+                    sampledCoefficients[i - 1][coefficient].imag();
+
+                const double yHere =
+                    sampledCoefficients[i][coefficient].imag();
+
+                const double yNext =
+                    sampledCoefficients[i + 1][coefficient].imag();
+
+                const double slopeDelta =
+                    (yNext - yHere) /
+                        (sampleQ[i + 1] - sampleQ[i]) -
+                    (yHere - yPrev) /
+                        (sampleQ[i] - sampleQ[i - 1]);
+
+                secondDerivative[i] = (sig - 1.0) / p;
+
+                u[i] =
+                    (6.0 * slopeDelta /
+                        (sampleQ[i + 1] - sampleQ[i - 1]) -
+                     sig * u[i - 1]) / p;
+            }
+
+            for (std::size_t k = n - 1; k-- > 0;)
+            {
+                secondDerivative[k] =
+                    secondDerivative[k] *
+                    secondDerivative[k + 1] + u[k];
+            }
+
+            std::vector<double> imagSecond = secondDerivative;
+
+            // Evaluate spline on full q grid.
+
+            for (std::size_t iq = 0; iq < qGrid.size(); ++iq)
+            {
+                const double q = qGrid[iq];
+
+                auto upper =
+                    std::upper_bound(sampleQ.begin(), sampleQ.end(), q);
+
+                std::size_t hi =
+                    upper == sampleQ.end()
+                        ? n - 1
+                        : static_cast<std::size_t>(
+                            upper - sampleQ.begin());
+
+                if (hi == 0)
+                    hi = 1;
+
+                const std::size_t lo = hi - 1;
+
+                const double h = sampleQ[hi] - sampleQ[lo];
+
+                const double a = (sampleQ[hi] - q) / h;
+                const double b = (q - sampleQ[lo]) / h;
+
+                const double realValue =
+                    a * sampledCoefficients[lo][coefficient].real() +
+                    b * sampledCoefficients[hi][coefficient].real() +
+                    ((a * a * a - a) * realSecond[lo] +
+                     (b * b * b - b) * realSecond[hi]) *
+                        h * h / 6.0;
+
+                const double imagValue =
+                    a * sampledCoefficients[lo][coefficient].imag() +
+                    b * sampledCoefficients[hi][coefficient].imag() +
+                    ((a * a * a - a) * imagSecond[lo] +
+                     (b * b * b - b) * imagSecond[hi]) *
+                        h * h / 6.0;
+
+                multipoles_[iq][coefficient] =
+                    {realValue, imagValue};
+            }
         }
     }
-    }
-    
 
-    // Store the water form factor at every requested q value.
+    interpolationMs += std::chrono::duration<double, std::milli>(
+        Clock::now() - interpolationStart).count();
+
+    // ============================================================
+    // Store water form factor at every requested q value
+    // ============================================================
+
     const auto& oxygen = table.get_element("O");
     const auto& hydrogen = table.get_element("H");
+
     waterFormFactors_.resize(qGrid.size());
 
     constexpr double OH_DISTANCE = 0.9572;
@@ -750,9 +1209,11 @@ void HydrationShell::compute_multipoles(
             : std::sin(x) / x;
 
         waterFormFactors_[iq] =
-            oxygen.evaluate(q) + 2.0 * hydrogen.evaluate(q) * sinc;
+            oxygen.evaluate(q) +
+            2.0 * hydrogen.evaluate(q) * sinc;
 
-        if (iq == 0 || iq == qGrid.size() / 2 ||
+        if (iq == 0 ||
+            iq == qGrid.size() / 2 ||
             iq + 1 == qGrid.size())
         {
             std::cout
@@ -761,16 +1222,49 @@ void HydrationShell::compute_multipoles(
                 << '\n';
         }
     }
-        std::cout
-            << "Hydration-shell multipoles calculated "
-            << (useInterpolation ? "with q interpolation:\n" : "directly:\n")
-            << "  Shell points: " << nPoints << "\n"
-            << "  Requested q points: " << qGrid.size() << "\n"
-            << "  Sampled q points: " << sampleCount << "\n"
-            << "  L: " << L << "\n"
-            << "  Coefficients per q: " << coefficientCount << "\n"
-            << "  Centre: (" << cx << ", " << cy << ", " << cz << ")\n";
+
+    // ============================================================
+    // Summary
+    // ============================================================
+
+    std::cout
+        << "Hydration-shell multipoles calculated "
+        << (useInterpolation
+            ? "with q interpolation:\n"
+            : "directly:\n")
+        << "  Shell points: " << nPoints << "\n"
+        << "  Requested q points: " << qGrid.size() << "\n"
+        << "  Sampled q points: " << sampleCount << "\n"
+        << "  L: " << L << "\n"
+        << "  Coefficients per q: " << coefficientCount << "\n"
+        << "  Centre: (" << cx << ", " << cy << ", " << cz << ")\n";
+
+    // ============================================================
+    // Timing report
+    // ============================================================
+
+    const double totalMs =
+        std::chrono::duration<double, std::milli>(
+            Clock::now() - totalStart).count();
+
+    std::cout << std::fixed << std::setprecision(2);
+
+    std::cout << "\n========== HYDRATION MULTIPOLE TIMINGS ==========\n"
+              << "Shell points:          " << nPoints << '\n'
+              << "Requested q values:   " << qGrid.size() << '\n'
+              << "Sampled q values:     " << sampleCount << '\n'
+              << "L:                    " << L << '\n'
+              << "Coefficients/q:       " << coefficientCount << '\n'
+              << "Angular:              " << angularMs << " ms\n"
+              << "Bessel:               " << besselMs << " ms\n"
+              << "Accumulation:          " << accumulationMs << " ms\n"
+            //   << "Validation reference: " << validationMs << " ms\n"
+              << "Interpolation:         " << interpolationMs << " ms\n"
+              << "Allocation:            " << allocationMs << " ms\n"
+              << "Total:                " << totalMs << " ms\n"
+              << "================================================\n";
 }
+
 
 void HydrationShell::validate_interpolation(
     const std::vector<HydrationPoint>& shellPoints,

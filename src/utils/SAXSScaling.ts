@@ -2,8 +2,7 @@ import type { SAXSProfile } from "../types/SAXSProfile";
 
 export interface SAXSCurve {
     qValues: number[];
-    intensities: number[];
-}
+    intensities: ArrayLike<number>;}
 
 export interface SAXSFitResult {
     scale: number;
@@ -441,4 +440,70 @@ export function fitSAXSScaleWithOffset(
     };
 }
 
+export interface SAXSGridFitResult {
+    scale: number;
+    chiSquared: number;
+}
 
+export function fitSAXSScaleForGridSearch(
+    experimental: SAXSProfile,
+    calculatedIntensities: ArrayLike<number>,
+    experimentalWeightedSumSquares: number
+): SAXSGridFitResult {
+
+    const n = experimental.q.length;
+
+    if (calculatedIntensities.length !== n) {
+        throw new Error(
+            "Experimental and calculated curves have different numbers of points."
+        );
+    }
+
+    let numerator = 0.0;
+    let denominator = 0.0;
+
+    for (let i = 0; i < n; i++) {
+        const Iexp = experimental.intensity[i];
+        const Icalc = calculatedIntensities[i];
+        const sigma = experimental.sigma[i];
+
+        if (
+            !Number.isFinite(Iexp) ||
+            !Number.isFinite(Icalc) ||
+            !Number.isFinite(sigma) ||
+            sigma <= 0
+        ) {
+            continue;
+        }
+
+        const weight = 1.0 / (sigma * sigma);
+
+        numerator += Iexp * Icalc * weight;
+        denominator += Icalc * Icalc * weight;
+    }
+
+    if (denominator === 0) {
+        throw new Error(
+            "Cannot determine scale: calculated intensities have zero weighted magnitude."
+        );
+    }
+
+    const scale = numerator / denominator;
+
+    // Chi-squared at the analytically optimal scale:
+    //
+    // sum(Iexp² / sigma²) - numerator² / denominator
+    //
+    // This avoids a third loop over the data to calculate residuals.
+
+    const chiSquared = Math.max(
+        0,
+        experimentalWeightedSumSquares -
+            (numerator * numerator) / denominator
+    );
+
+    return {
+        scale,
+        chiSquared
+    };
+}

@@ -10,7 +10,6 @@ struct Params {
 
 const WORKGROUP_SIZE : u32 = 256u;
 const M_TILE_SIZE : u32 = 8u;
-const MAX_ORDERS : u32 = 65u;
 
 @group(0) @binding(0)
 var<storage, read> harmonics : array<f32>;
@@ -36,20 +35,58 @@ fn main(
     @builtin(local_invocation_id) localId : vec3<u32>
 ) {
     let qIndex = workgroupId.y;
-    let l = workgroupId.z;
     let threadIndex = localId.x;
 
-    if (qIndex >= params.qCount || l > params.L) {
+    if (qIndex >= params.qCount) {
         return;
     }
 
-    var sums : array<vec2<f32>, 65>;
+    // ------------------------------------------------------------
+    // Decode workgroupId.z into an l value and an m-tile index.
+    //
+    // Each l has ceil((l + 1) / M_TILE_SIZE) tiles.
+    // ------------------------------------------------------------
 
-    for (var m = 0u; m < MAX_ORDERS; m++) {
-        sums[m] = vec2<f32>(0.0, 0.0);
+    var remaining = workgroupId.z;
+    var l = 0u;
+    var tileIndex = 0u;
+    var found = false;
+
+    loop {
+        if (l > params.L) {
+            break;
+        }
+
+        let tilesForL = (l + M_TILE_SIZE) / M_TILE_SIZE;
+
+        if (remaining < tilesForL) {
+            tileIndex = remaining;
+            found = true;
+            break;
+        }
+
+        remaining -= tilesForL;
+        l++;
     }
 
+    if (!found) {
+        return;
+    }
+
+    let mStart = tileIndex * M_TILE_SIZE;
     let nOrders = params.L + 1u;
+
+    // ------------------------------------------------------------
+    // Accumulate this tile's m coefficients over all atoms.
+    //
+    // Each thread holds only eight complex accumulators.
+    // ------------------------------------------------------------
+
+    var sums : array<vec2<f32>, 8>;
+
+    for (var t = 0u; t < M_TILE_SIZE; t++) {
+        sums[t] = vec2<f32>(0.0, 0.0);
+    }
 
     for (
         var atomIndex = threadIndex;
@@ -57,122 +94,107 @@ fn main(
         atomIndex += WORKGROUP_SIZE
     ) {
         let besselIndex =
-            (qIndex * nOrders + l) *
-            params.atomCount + atomIndex;
+            (qIndex * nOrders + l) * params.atomCount + atomIndex;
 
         let commonFactor = weightedBessel[besselIndex];
-
-        // Map the filtered excluded-volume atom back to
-        // its original position in the atomic GPU arrays.
         let originalAtomIndex = atomIndices[atomIndex];
 
-        for (var m = 0u; m <= l; m++) {
-            let coefficientIndex =
-                l * (l + 1u) / 2u + m;
-
-            // The harmonic buffer uses the ORIGINAL atom count.
-            let harmonicIndex =
-                (coefficientIndex * params.originalAtomCount +
-                originalAtomIndex) * 2u;
-
-            let yReal = harmonics[harmonicIndex];
-            let yImag = harmonics[harmonicIndex + 1u];
-
-            // Multiply by conjugate(Y_lm).
-            sums[m].x += commonFactor * yReal;
-            sums[m].y -= commonFactor * yImag;
-        }
-    }
-
-    for (
-        var mStart = 0u;
-        mStart <= l;
-        mStart += M_TILE_SIZE
-    ) {
         for (var t = 0u; t < M_TILE_SIZE; t++) {
             let m = mStart + t;
 
             if (m <= l) {
-                partialReal[t][threadIndex] = sums[m].x;
-                partialImag[t][threadIndex] = sums[m].y;
-            } else {
-                partialReal[t][threadIndex] = 0.0;
-                partialImag[t][threadIndex] = 0.0;
+                let coefficientIndex = l * (l + 1u) / 2u + m;
+
+                let harmonicIndex =
+                    (coefficientIndex * params.originalAtomCount
+                    + originalAtomIndex) * 2u;
+
+                let yReal = harmonics[harmonicIndex];
+                let yImag = harmonics[harmonicIndex + 1u];
+
+                sums[t].x += commonFactor * yReal;
+                sums[t].y -= commonFactor * yImag;
             }
         }
+    }
 
-        workgroupBarrier();
+    // ------------------------------------------------------------
+    // Reduce the eight m accumulators across the workgroup.
+    // ------------------------------------------------------------
 
-        var stride = WORKGROUP_SIZE / 2u;
+    for (var t = 0u; t < M_TILE_SIZE; t++) {
+        partialReal[t][threadIndex] = sums[t].x;
+        partialImag[t][threadIndex] = sums[t].y;
+    }
 
-        loop {
-            if (stride == 0u) {
-                break;
-            }
+    workgroupBarrier();
 
-            if (threadIndex < stride) {
-                for (var t = 0u; t < M_TILE_SIZE; t++) {
-                    partialReal[t][threadIndex] +=
-                        partialReal[t][threadIndex + stride];
+    var stride = WORKGROUP_SIZE / 2u;
 
-                    partialImag[t][threadIndex] +=
-                        partialImag[t][threadIndex + stride];
-                }
-            }
-
-            workgroupBarrier();
-            stride /= 2u;
+    loop {
+        if (stride == 0u) {
+            break;
         }
 
-        if (threadIndex == 0u) {
-            let fourPi = 12.566370614359172;
-
+        if (threadIndex < stride) {
             for (var t = 0u; t < M_TILE_SIZE; t++) {
-                let m = mStart + t;
+                partialReal[t][threadIndex] +=
+                    partialReal[t][threadIndex + stride];
 
-                if (m <= l) {
-                    let coefficientIndex =
-                        l * (l + 1u) / 2u + m;
-
-                    let outputIndex =
-                        ((params.qOffset + qIndex) *
-                        params.positiveCount +
-                        coefficientIndex) * 2u;
-
-                    let realSum = partialReal[t][0];
-                    let imagSum = partialImag[t][0];
-
-                    var outputReal = 0.0;
-                    var outputImag = 0.0;
-
-                    switch (l % 4u) {
-                        case 0u: {
-                            outputReal = realSum;
-                            outputImag = imagSum;
-                        }
-                        case 1u: {
-                            outputReal = -imagSum;
-                            outputImag = realSum;
-                        }
-                        case 2u: {
-                            outputReal = -realSum;
-                            outputImag = -imagSum;
-                        }
-                        default: {
-                            outputReal = imagSum;
-                            outputImag = -realSum;
-                        }
-                    }
-
-                    coefficientOutput[outputIndex] =
-                        outputReal * fourPi;
-
-                    coefficientOutput[outputIndex + 1u] =
-                        outputImag * fourPi;
-                }
+                partialImag[t][threadIndex] +=
+                    partialImag[t][threadIndex + stride];
             }
         }
 
         workgroupBarrier();
+        stride /= 2u;
+    }
+
+    // ------------------------------------------------------------
+    // Write the completed coefficients.
+    // ------------------------------------------------------------
+
+    if (threadIndex == 0u) {
+        let fourPi = 12.566370614359172;
+
+        for (var t = 0u; t < M_TILE_SIZE; t++) {
+            let m = mStart + t;
+
+            if (m <= l) {
+                let coefficientIndex = l * (l + 1u) / 2u + m;
+
+                let outputIndex =
+                    ((params.qOffset + qIndex) * params.positiveCount
+                    + coefficientIndex) * 2u;
+
+                let realSum = partialReal[t][0];
+                let imagSum = partialImag[t][0];
+
+                var outputReal = 0.0;
+                var outputImag = 0.0;
+
+                switch (l % 4u) {
+                    case 0u: {
+                        outputReal = realSum;
+                        outputImag = imagSum;
+                    }
+                    case 1u: {
+                        outputReal = -imagSum;
+                        outputImag = realSum;
+                    }
+                    case 2u: {
+                        outputReal = -realSum;
+                        outputImag = -imagSum;
+                    }
+                    default: {
+                        outputReal = imagSum;
+                        outputImag = -realSum;
+                    }
+                }
+
+                coefficientOutput[outputIndex] = outputReal * fourPi;
+                coefficientOutput[outputIndex + 1u] = outputImag * fourPi;
+            }
+        }
     }
 }

@@ -34,11 +34,17 @@ public:
     //
     // amplitudes[qIndex * atomCount + atomIndex]
     //
-    void prepare_buffers(
+    // Generate q-dependent scattering amplitudes for GPU use.
+    void prepare_amplitudes(
         const std::vector<AtomData>& atoms,
         const FormFactorTable& table,
-        const std::vector<float>& qValues);
+        const std::vector<float>& qValues
+    );
 
+    // Generate atom positions for Debye GPU use.
+    void prepare_positions(
+        const std::vector<AtomData>& atoms
+    );
 
     // CPU curve access
     size_t curve_size() const;

@@ -5,6 +5,7 @@ struct Params {
     L : u32,
     positiveCount : u32,
     qOffset : u32,
+    amplitudeQOffset : u32,
 };
 
 const WORKGROUP_SIZE : u32 = 256u;
@@ -50,7 +51,7 @@ fn main(
     // loaded only once, regardless of the number of m-tiles.
     var sums : array<vec2<f32>, 65>;
 
-    for (var m = 0u; m < MAX_ORDERS; m++) {
+    for (var m = 0u; m <= l; m++) {
         sums[m] = vec2<f32>(0.0, 0.0);
     }
 
@@ -61,7 +62,8 @@ fn main(
         atomIndex += WORKGROUP_SIZE
     ) {
         let amplitudeIndex =
-            qIndex * params.atomCount + atomIndex;
+            (params.amplitudeQOffset + qIndex) *
+            params.atomCount + atomIndex;
 
         let f = amplitudes[amplitudeIndex];
 
